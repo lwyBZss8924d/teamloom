@@ -1,0 +1,6 @@
+[alias]
+verify-formal = "verus verify -p teamloom-formal --locked --check-toolchain --fwd-verus-args-to roots -- --no-cheating"
+verify-focus = "verus focus -p teamloom-formal --locked --check-toolchain --fwd-verus-args-to roots -- --no-cheating"
+lint = "clippy --workspace --all-targets --locked -- -D warnings"
+test-all = "test --workspace --locked"
+fmt-check = "fmt --all -- --check"

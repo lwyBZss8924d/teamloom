@@ -1,0 +1,25 @@
+[package]
+name = "teamloom-server"
+description = "Authenticated HTTP control plane and 12-hex browser-paired read-only Kanban/Swarm cockpit for teamloom."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+axum.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+teamloom-core.workspace = true
+teamloom-formal.workspace = true
+teamloom-symphony.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+uuid.workspace = true
+
+[lints]
+workspace = true

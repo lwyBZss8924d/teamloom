@@ -1,0 +1,54 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/teamloom-formal",
+    "crates/teamloom-symphony",
+    "crates/teamloom-core",
+    "crates/teamloom-server",
+    "crates/teamloom-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.96"
+license = "MIT"
+authors = ["Arthur Wang and TeamLoom Contributors"]
+repository = "https://github.com/lwyBZss8924d/teamloom"
+
+[workspace.metadata.verus]
+verus = "0.2026.11.22.1ce6a59"
+vstd = "0.0.0-2026-11-22-0344"
+z3 = "4.16.0"
+rust_toolchain = "1.100.0"
+
+[workspace.dependencies]
+axum = "0.8"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.6", features = ["derive", "env"] }
+rusqlite = { version = "0.39", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+teamloom-core = { path = "crates/teamloom-core" }
+teamloom-formal = { path = "crates/teamloom-formal" }
+teamloom-server = { path = "crates/teamloom-server" }
+teamloom-symphony = { path = "crates/teamloom-symphony" }
+thiserror = "2.0"
+tokio = { version = "1.53", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+uuid = { version = "1.27", features = ["serde", "v4"] }
+vstd = "=0.0.0-2026-11-22-0344"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)', 'cfg(verus_keep_ghost)'] }
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

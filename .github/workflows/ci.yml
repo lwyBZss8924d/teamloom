@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify-and-test:
+    name: Verus Proofs, Google Rust Style & Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Bootstrap pinned Rust 1.100.0 + Verus 0.2026.11.22.1ce6a59 + Z3 4.16.0
+        run: |
+          chmod +x ./scripts/bootstrap-dev-tools.sh
+          ./scripts/bootstrap-dev-tools.sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Check formatting (Google Rust Style max_width = 100)
+        run: cargo fmt-check
+
+      - name: Verify formal kernel with Verus (--locked --check-toolchain --no-cheating)
+        run: cargo verify-formal
+
+      - name: Run Clippy strict lints (-D warnings, unsafe_code = forbid)
+        run: cargo lint
+
+      - name: Run unit, formal-conformance, HTTP E2E, and zero-leak tests
+        run: cargo test-all

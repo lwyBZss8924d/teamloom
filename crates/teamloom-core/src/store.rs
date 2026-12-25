@@ -1,0 +1,3892 @@
+//! ACID SQLite WAL persistence engine calling `teamloom-formal` on every state transition.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use chrono::Utc;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use teamloom_formal::a2a_guard::{
+    evaluate_reply_settlement, is_visible_in_unread_inbox, resolve_idempotency, A2aMessageKind,
+    EnvelopeTarget, IdempotencyOutcome, MessageStatus,
+};
+use teamloom_formal::circuit::{
+    check_request_merge_permit, init_circuit, step_abandon_circuit, step_judge_accept_residuals,
+    step_judge_grant_round, step_observe_merge, step_record_ci, step_record_review, step_sync_head,
+    ActorRole, CiState, CircuitState, CircuitStatus, GateVerdict, InitialCircuitInput,
+    MergeConformity,
+};
+use teamloom_formal::durable::{
+    step_deliver_signal, step_park_task, step_record_restart, DurableStatus, SignalDeliveryInput,
+    SignalDeliveryOutcome, SignalSlotState, WaitPolicy, WakeKind,
+};
+use teamloom_formal::journal::{
+    lookup_replay_journal, validate_law_ratification, validate_teamwork_run_transition,
+    JournalLookup, TeamworkRunState,
+};
+use teamloom_formal::seat_handoff::{
+    effective_seat_state, select_reviewer_route, step_role_handoff, validate_seat_upsert,
+    verify_seat_credential, ReviewerRoute, SeatSnapshot, SeatState,
+};
+use teamloom_formal::symphony::{
+    check_lease_timeout, next_symphony_phase, step_accept_issue, step_invalidate_acceptance,
+    step_recover_uncertain, CapacityCeilings, OccupancySnapshot, ProjectMode, SymphonyPhase,
+    SymphonyStage,
+};
+use teamloom_symphony::{
+    apply_kanban_mutation, compute_effective_phase, evaluate_dispatch, KanbanCard,
+    KanbanMutationResult, KanbanSprint, SymphonyPoolSpec, SymphonyWorkItem,
+};
+use uuid::Uuid;
+
+use crate::error::TeamLoomError;
+use crate::guard::{
+    compute_verbatim_patch_id, nonzero_digest_u64, sha256_hex, validate_english_a2a_text,
+    validate_git_oid, validate_identifier, validate_shared_rel_path, verify_sha256_match,
+};
+
+/// Current UTC epoch timestamp in milliseconds.
+pub fn now_epoch_ms() -> u64 {
+    u64::try_from(Utc::now().timestamp_millis()).unwrap_or(0)
+}
+
+/// Authenticated caller context resolved from an operator or per-seat Bearer token (`T5..T7`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuthenticatedCaller {
+    /// True iff authenticated with the human operator master token.
+    pub is_operator: bool,
+    /// Bound numeric seat ID when authenticated with a per-seat token.
+    pub bound_team_num: Option<u32>,
+    /// Bound seat name when authenticated with a per-seat token.
+    pub bound_team_name: Option<String>,
+    /// Bound seat role when authenticated with a per-seat token.
+    pub bound_role: Option<ActorRole>,
+}
+
+/// Public seat record returned by roster queries.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeatRecord {
+    /// Internal numeric ID.
+    pub team_num: u32,
+    /// Unique team identifier.
+    pub team_name: String,
+    /// Assigned role.
+    pub role: String,
+    /// Host name.
+    pub host: String,
+    /// Heterogeneous CLI client (`claude`, `agy`, `codex`, ...).
+    pub client: String,
+    /// Optional native CLI session UUID.
+    pub session_id: Option<String>,
+    /// Optional Tern/tmux pane identifier.
+    pub pane_id: Option<String>,
+    /// Optional confined worktree directory.
+    pub worktree: Option<String>,
+    /// Effective runtime state after `effective_seat_state` cooldown normalization (`C18`).
+    pub state: String,
+    /// Optional UTC ms timestamp when quota cooldown expires.
+    pub quota_until_ms: Option<u64>,
+    /// Monotonic fencing epoch (`T7`, `C16b`).
+    pub epoch: u64,
+    /// Last heartbeat/update UTC ms.
+    pub updated_ms: u64,
+}
+
+/// Attachment metadata embedded in an A2A envelope (`C15`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentRef {
+    /// Logical attachment name.
+    pub name: String,
+    /// Content MIME or schema identifier (`teamloom.<record>/v1` or `application/json`).
+    pub schema: String,
+    /// Confined relative path under `shared_workspace_dir`.
+    pub rel_path: String,
+    /// Expected 64-hex SHA-256 digest verified before send and on read (`C15`).
+    pub sha256: String,
+    /// Byte length.
+    pub bytes: u64,
+}
+
+/// Request payload to send a Duplex A2A envelope.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendA2aRequest {
+    /// Sender team name.
+    pub from_team: String,
+    /// Target recipient team name (mutually exclusive with `to_role_seat`).
+    pub to_team: Option<String>,
+    /// Target role seat (`"pm-header"` or `"pm-pair"` — `N5` seat-addressed mail!).
+    pub to_role_seat: Option<String>,
+    /// Message kind (`dispatch`, `question`, `critique`, `decision`, `result`, `progress`, `ack`, `handoff`).
+    pub kind: String,
+    /// Optional parent `msg_id` when replying.
+    pub in_reply_to: Option<String>,
+    /// Optional sender-scoped idempotency key (`C9a`, `C9b`).
+    pub idempotency_key: Option<String>,
+    /// Single-line English subject.
+    pub subject: String,
+    /// Multi-line English Markdown body.
+    pub body_en: String,
+    /// Structured machine-readable shared workspace attachments.
+    pub attachments: Vec<AttachmentRef>,
+    /// Envelope TTL in milliseconds (default `86_400_000`).
+    pub ttl_ms: u64,
+    /// Whether a terminal wake notice is requested (`C13`).
+    pub request_wake: bool,
+}
+
+/// Stored Duplex A2A message record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct A2aMessageRecord {
+    /// Monotonic global sequence number.
+    pub seq: u64,
+    /// Unique message UUID.
+    pub msg_id: String,
+    /// Conversation thread root `msg_id`.
+    pub thread_id: String,
+    /// Parent `msg_id` if a reply.
+    pub in_reply_to: Option<String>,
+    /// Sender team name.
+    pub from_team: String,
+    /// `"team"` or `"role"`.
+    pub target_kind: String,
+    /// Recipient team name or role name.
+    pub target_value: String,
+    /// Envelope kind.
+    pub kind: String,
+    /// Optional sender-scoped idempotency key.
+    pub idempotency_key: Option<String>,
+    /// Validated English subject.
+    pub subject: String,
+    /// Validated English Markdown body.
+    pub body_en: String,
+    /// Verified attachments.
+    pub attachments: Vec<AttachmentRef>,
+    /// Immutable SHA-256 over canonical envelope contents.
+    pub envelope_sha256: String,
+    /// `"queued"`, `"delivered"`, or `"acked"`.
+    pub status: String,
+    /// True once explicitly settled by the authorized recipient or substantive reply.
+    pub durably_settled: bool,
+    /// Optional visibility lease expiry timestamp (`C12`).
+    pub lease_until_ms: Option<u64>,
+    /// Envelope expiry timestamp (`C10`).
+    pub expires_ms: u64,
+    /// True when terminal wake delivery is still pending (`C13`).
+    pub wake_pending: bool,
+    /// Child `msg_id` that substantively answered this request, if any (`I12`).
+    pub replied_msg_id: Option<String>,
+    /// Creation timestamp in UTC ms.
+    pub created_ms: u64,
+}
+
+/// Public snapshot of a tracked PR Gate-Loop Circuit (`LAW-01`, `LAW-02`, `LAW-04`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrCircuitRecord {
+    /// GitHub pull request number.
+    pub pr_number: u32,
+    /// Builder owner team name.
+    pub owner_team: String,
+    /// Current 40-hex head commit SHA.
+    pub head_sha: String,
+    /// Target base branch 40-hex commit SHA.
+    pub base_sha: String,
+    /// Service-computed 40-hex `git patch-id --verbatim` hash (`C4`, `I3`).
+    pub patch_hash: String,
+    /// Review-round objection count (`C2a`).
+    pub objection_count: u32,
+    /// True iff current patch round already recorded an objection.
+    pub round_has_objection: bool,
+    /// Configured objection limit (`default = 2`).
+    pub max_objections: u32,
+    /// Judge grants consumed so far.
+    pub judge_grants_used: u32,
+    /// Maximum Judge grants permitted (`T6`).
+    pub max_judge_grants: u32,
+    /// Lifecycle status (`open`, `remediating`, `tripped_gate_loop`, `merged`, `abandoned`).
+    pub status: String,
+    /// CI rollup state (`pending`, `success`, `failure`).
+    pub ci_state: String,
+    /// Assigned independent PR verifier team, if any.
+    pub verifier_team: Option<String>,
+    /// Independent verifier verdict (`pending`, `pass`, `hold`).
+    pub verifier_verdict: String,
+    /// Assigned independent delivery reviewer team, if any.
+    pub delivery_team: Option<String>,
+    /// Independent delivery verdict (`pending`, `pass`, `hold`).
+    pub delivery_verdict: String,
+    /// Single-round Judge override objection level, if granted (`C5`).
+    pub override_objection_granted: Option<u32>,
+    /// Exact `patch_hash` whose verifier `Hold` was waived via `accept_residuals` (`T12`).
+    pub residual_accepted_patch_hash: Option<String>,
+    /// Landed merge commit SHA once `observe_merge` runs.
+    pub merge_commit_sha: Option<String>,
+    /// `"conforming"` or `"out_of_band"` (`C6a`, `T11`).
+    pub merge_conformity: Option<String>,
+    /// Last updated UTC ms.
+    pub updated_ms: u64,
+}
+
+/// Ratified constitutional law record (`C7`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LawRecord {
+    /// Law identifier (e.g. `"LAW-01"`).
+    pub law_id: String,
+    /// Strictly monotonic law version (`>= 1`).
+    pub version: u32,
+    /// Short English title.
+    pub title: String,
+    /// Full English specification text.
+    pub body_en: String,
+    /// Active `pm-header` team that co-ratified this version.
+    pub header_ratifier: String,
+    /// Distinct active `pm-pair` team that co-ratified this version.
+    pub pair_ratifier: String,
+    /// Ratification UTC ms.
+    pub ratified_ms: u64,
+}
+
+/// Append-only audit event record (`N9`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditEvent {
+    /// Monotonic event cursor sequence.
+    pub event_seq: u64,
+    /// Event category (`"seat"`, `"a2a"`, `"circuit"`, `"durable"`, `"kanban"`, `"symphony"`, `"law"`).
+    pub category: String,
+    /// Acting seat or `"operator"`.
+    pub actor: String,
+    /// Target identifier.
+    pub subject: String,
+    /// Structured JSON event payload.
+    pub detail: serde_json::Value,
+    /// Event UTC ms.
+    pub created_ms: u64,
+}
+
+/// Durable task snapshot (`@earendil-works/pi-durable` synthesis).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DurableTaskRecord {
+    /// Task identifier.
+    pub task_id: String,
+    /// Owning team name.
+    pub owner_team: String,
+    /// Lifecycle status (`runnable`, `running`, `sleeping`, `terminal`, `faulted`, `aborted`).
+    pub status: String,
+    /// Consecutive restart count since last clean park.
+    pub restarts: u32,
+    /// Fault breaker limit.
+    pub restart_limit: u32,
+    /// Active wait policy (`"any"` or `"all"`), when parked.
+    pub wait_policy: Option<String>,
+    /// Signal keys `(signal_name, signal_key)` currently awaited.
+    pub wait_signals: Vec<(String, String)>,
+    /// Optional sleep deadline in UTC ms.
+    pub wait_until_ms: Option<u64>,
+    /// Last wake cause (`still_sleeping`, `early_signal`, `live_signal`, `deadline_expired`).
+    pub last_wake_kind: String,
+    /// Updated UTC ms.
+    pub updated_ms: u64,
+}
+
+/// High-level system telemetry summary returned by `/api/status` and `/board`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemStatusSnapshot {
+    /// Current leader fencing epoch (`T7`).
+    pub leader_epoch: u64,
+    /// Symphony project mode (`"active_build"` or `"frozen"`).
+    pub project_mode: String,
+    /// Total accepted Symphony points.
+    pub project_points: u32,
+    /// Registered multi-host daemon seats.
+    pub teams: Vec<SeatRecord>,
+    /// Tracked PR gate-loop circuits.
+    pub pr_circuits: Vec<PrCircuitRecord>,
+    /// Kanban sprint summaries.
+    pub kanban_sprints: Vec<KanbanSprint>,
+    /// Symphony work items with derived effective phases.
+    pub symphony_issues: Vec<(SymphonyWorkItem, String)>,
+    /// Total A2A messages stored.
+    pub total_a2a_messages: u64,
+    /// Unsettled unread A2A messages.
+    pub unread_a2a_messages: u64,
+}
+
+/// Thread-safe SQLite WAL store and confined shared-artifact directory manager.
+pub struct TeamLoomStore {
+    conn: Mutex<Connection>,
+    shared_dir: PathBuf,
+}
+
+impl TeamLoomStore {
+    /// Open or initialize a `TeamLoomStore` at `db_path` with `shared_dir` for cross-host artifacts.
+    pub fn open(
+        db_path: &Path,
+        shared_dir: &Path,
+        operator_token: Option<&str>,
+    ) -> Result<Self, TeamLoomError> {
+        if let Some(parent) = db_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        fs::create_dir_all(shared_dir)?;
+        let conn = Connection::open(db_path)?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = FULL;
+             PRAGMA foreign_keys = ON;
+             PRAGMA busy_timeout = 5000;",
+        )?;
+        let store = Self {
+            conn: Mutex::new(conn),
+            shared_dir: shared_dir.to_path_buf(),
+        };
+        store.init_schema(operator_token)?;
+        Ok(store)
+    }
+
+    /// Open an isolated in-memory + temp-dir store for deterministic unit/property tests.
+    pub fn open_in_memory(shared_dir: &Path, operator_token: &str) -> Result<Self, TeamLoomError> {
+        fs::create_dir_all(shared_dir)?;
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        let store = Self {
+            conn: Mutex::new(conn),
+            shared_dir: shared_dir.to_path_buf(),
+        };
+        store.init_schema(Some(operator_token))?;
+        Ok(store)
+    }
+
+    fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, TeamLoomError> {
+        self.conn
+            .lock()
+            .map_err(|_| TeamLoomError::Storage("sqlite mutex poisoned".to_string()))
+    }
+
+    fn init_schema(&self, operator_token: Option<&str>) -> Result<(), TeamLoomError> {
+        let conn = self.lock_conn()?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS meta (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                leader_epoch INTEGER NOT NULL,
+                operator_token_sha256 TEXT NOT NULL,
+                project_points INTEGER NOT NULL,
+                project_mode TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS teams (
+                team_num INTEGER PRIMARY KEY AUTOINCREMENT,
+                team_name TEXT NOT NULL UNIQUE,
+                role TEXT NOT NULL,
+                host TEXT NOT NULL,
+                client TEXT NOT NULL,
+                session_id TEXT,
+                pane_id TEXT,
+                worktree TEXT,
+                state TEXT NOT NULL,
+                quota_until_ms INTEGER,
+                quota_parse_failed INTEGER NOT NULL DEFAULT 0,
+                epoch INTEGER NOT NULL,
+                seat_token_sha256 TEXT,
+                updated_ms INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS a2a_messages (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                msg_id TEXT NOT NULL UNIQUE,
+                thread_id TEXT NOT NULL,
+                in_reply_to TEXT,
+                from_team TEXT NOT NULL,
+                target_kind TEXT NOT NULL,
+                target_value TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                idempotency_key TEXT,
+                subject TEXT NOT NULL,
+                body_en TEXT NOT NULL,
+                attachments_json TEXT NOT NULL,
+                envelope_sha256 TEXT NOT NULL,
+                payload_hash_u64 TEXT NOT NULL,
+                status TEXT NOT NULL,
+                durably_settled INTEGER NOT NULL DEFAULT 0,
+                lease_until_ms INTEGER,
+                expires_ms INTEGER NOT NULL,
+                wake_pending INTEGER NOT NULL DEFAULT 0,
+                replied_msg_id TEXT,
+                created_ms INTEGER NOT NULL,
+                acked_ms INTEGER,
+                UNIQUE(from_team, idempotency_key)
+            );
+            CREATE TABLE IF NOT EXISTS pr_circuits (
+                pr_number INTEGER PRIMARY KEY,
+                owner_team_num INTEGER NOT NULL,
+                owner_team TEXT NOT NULL,
+                head_sha TEXT NOT NULL,
+                base_sha TEXT NOT NULL,
+                patch_hash TEXT NOT NULL,
+                head_id TEXT NOT NULL,
+                base_id TEXT NOT NULL,
+                patch_id TEXT NOT NULL,
+                objection_count INTEGER NOT NULL,
+                round_has_objection INTEGER NOT NULL,
+                max_objections INTEGER NOT NULL,
+                judge_grants_used INTEGER NOT NULL,
+                max_judge_grants INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                ci_state TEXT NOT NULL,
+                verifier_team_num INTEGER,
+                verifier_team TEXT,
+                verifier_verdict TEXT NOT NULL,
+                delivery_team_num INTEGER,
+                delivery_team TEXT,
+                delivery_verdict TEXT NOT NULL,
+                override_objection_granted INTEGER,
+                residual_accepted_patch_id TEXT,
+                residual_accepted_patch_hash TEXT,
+                merge_commit_sha TEXT,
+                merge_commit_id TEXT,
+                merge_conformity TEXT,
+                updated_ms INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS harness_laws (
+                law_id TEXT PRIMARY KEY,
+                version INTEGER NOT NULL,
+                title TEXT NOT NULL,
+                body_en TEXT NOT NULL,
+                header_ratifier TEXT NOT NULL,
+                pair_ratifier TEXT NOT NULL,
+                ratified_ms INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS teamwork_runs (
+                run_id TEXT PRIMARY KEY,
+                scope TEXT NOT NULL,
+                mode TEXT NOT NULL,
+                state TEXT NOT NULL,
+                spec_json TEXT NOT NULL,
+                updated_ms INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS durable_tasks (
+                task_id TEXT PRIMARY KEY,
+                owner_team TEXT NOT NULL,
+                status TEXT NOT NULL,
+                restarts INTEGER NOT NULL,
+                restart_limit INTEGER NOT NULL,
+                wait_policy TEXT,
+                wait_signals_json TEXT NOT NULL,
+                wait_until_ms INTEGER,
+                last_wake_kind TEXT NOT NULL,
+                updated_ms INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS durable_signals (
+                task_id TEXT NOT NULL,
+                signal_name TEXT NOT NULL,
+                signal_key TEXT NOT NULL,
+                slot_state TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                value_hash_u64 TEXT NOT NULL,
+                updated_ms INTEGER NOT NULL,
+                PRIMARY KEY(task_id, signal_name, signal_key)
+            );
+            CREATE TABLE IF NOT EXISTS durable_journal (
+                task_id TEXT NOT NULL,
+                call_key TEXT NOT NULL,
+                args_hash_u64 TEXT NOT NULL,
+                result_json TEXT NOT NULL,
+                created_ms INTEGER NOT NULL,
+                PRIMARY KEY(task_id, call_key)
+            );
+            CREATE TABLE IF NOT EXISTS kanban_sprints (
+                scope TEXT PRIMARY KEY,
+                version INTEGER NOT NULL,
+                sprint_json TEXT NOT NULL,
+                updated_ms INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS symphony_pools (
+                pool_num INTEGER PRIMARY KEY,
+                pool_id TEXT NOT NULL UNIQUE,
+                is_review_pool INTEGER NOT NULL,
+                budget_cap_ms INTEGER NOT NULL,
+                used_ms INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS symphony_issues (
+                issue_id TEXT PRIMARY KEY,
+                item_json TEXT NOT NULL,
+                updated_ms INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS browser_pairings (
+                code_12hex TEXT PRIMARY KEY,
+                approved INTEGER NOT NULL DEFAULT 0,
+                session_token_sha256 TEXT,
+                expires_ms INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS audit_events (
+                event_seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                category TEXT NOT NULL,
+                actor TEXT NOT NULL,
+                subject TEXT NOT NULL,
+                detail_json TEXT NOT NULL,
+                created_ms INTEGER NOT NULL
+            );",
+        )?;
+
+        let op_hash = operator_token
+            .filter(|t| !t.is_empty())
+            .map(|t| sha256_hex(t.as_bytes()))
+            .unwrap_or_default();
+        let exists: Option<i64> = conn
+            .query_row("SELECT id FROM meta WHERE id = 1", [], |r| r.get(0))
+            .optional()?;
+        if exists.is_none() {
+            conn.execute(
+                "INSERT INTO meta (id, leader_epoch, operator_token_sha256, project_points, project_mode)
+                 VALUES (1, 1, ?1, 0, 'active_build')",
+                params![op_hash],
+            )?;
+        } else if !op_hash.is_empty() {
+            conn.execute(
+                "UPDATE meta SET operator_token_sha256 = ?1 WHERE id = 1",
+                params![op_hash],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn append_audit_tx(
+        conn: &Connection,
+        category: &str,
+        actor: &str,
+        subject: &str,
+        detail: serde_json::Value,
+        now_ms: u64,
+    ) -> Result<(), TeamLoomError> {
+        conn.execute(
+            "INSERT INTO audit_events (category, actor, subject, detail_json, created_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                category,
+                actor,
+                subject,
+                serde_json::to_string(&detail).unwrap_or_else(|_| "{}".to_string()),
+                i64::try_from(now_ms).unwrap_or(i64::MAX),
+            ],
+        )?;
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Authentication & Per-Seat Credential Verification (`T5`, `T6`, `T7`)
+    // -------------------------------------------------------------------------
+
+    /// Resolve a raw Bearer token to an `AuthenticatedCaller`.
+    pub fn authenticate_token(
+        &self,
+        raw_token: &str,
+    ) -> Result<AuthenticatedCaller, TeamLoomError> {
+        if raw_token.trim().is_empty() {
+            return Err(TeamLoomError::Unauthorized(
+                "empty bearer token".to_string(),
+            ));
+        }
+        let digest = sha256_hex(raw_token.as_bytes());
+        let conn = self.lock_conn()?;
+        let op_hash: String = conn.query_row(
+            "SELECT operator_token_sha256 FROM meta WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )?;
+        if !op_hash.is_empty() && digest == op_hash {
+            return Ok(AuthenticatedCaller {
+                is_operator: true,
+                bound_team_num: None,
+                bound_team_name: None,
+                bound_role: None,
+            });
+        }
+        let seat_row: Option<(u32, String, String)> = conn
+            .query_row(
+                "SELECT team_num, team_name, role FROM teams WHERE seat_token_sha256 = ?1",
+                params![digest],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((team_num, team_name, role_str)) = seat_row else {
+            return Err(TeamLoomError::Unauthorized(
+                "unrecognized bearer credential".to_string(),
+            ));
+        };
+        Ok(AuthenticatedCaller {
+            is_operator: false,
+            bound_team_num: Some(team_num),
+            bound_team_name: Some(team_name),
+            bound_role: Some(parse_actor_role(&role_str)?),
+        })
+    }
+
+    /// Enforce Verus-verified `verify_seat_credential` so a seat token cannot impersonate another team or Operator.
+    pub fn verify_caller_claims(
+        &self,
+        caller: &AuthenticatedCaller,
+        claimed_team_num: u32,
+        claimed_role: ActorRole,
+    ) -> Result<(), TeamLoomError> {
+        verify_seat_credential(
+            caller.bound_team_num,
+            caller.is_operator,
+            claimed_team_num,
+            claimed_role,
+        )
+        .map_err(TeamLoomError::SeatViolation)?;
+        if !caller.is_operator && caller.bound_role != Some(claimed_role) {
+            return Err(TeamLoomError::Forbidden(
+                "claimed role does not match authenticated seat's live role".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Swarm Seats, Quota Cooldowns (`C18`), and Fenced Handoffs (`C16`, `T7`)
+    // -------------------------------------------------------------------------
+
+    /// Register or update a team daemon seat while enforcing single active `pm-header`/`pm-pair`
+    /// exclusivity and monotonic fencing epochs (`C16a`, `C16b`, `T7`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_seat(
+        &self,
+        team_name: &str,
+        role_str: &str,
+        host: &str,
+        client: &str,
+        session_id: Option<&str>,
+        pane_id: Option<&str>,
+        worktree: Option<&str>,
+        state_str: &str,
+        quota_until_iso_or_ms: Option<&str>,
+        candidate_epoch: Option<u64>,
+        seat_token: Option<&str>,
+        now_ms: u64,
+    ) -> Result<SeatRecord, TeamLoomError> {
+        validate_identifier("team_name", team_name)?;
+        validate_identifier("host", host)?;
+        validate_identifier("client", client)?;
+        if let Some(sid) = session_id {
+            validate_identifier("session_id", sid)?;
+        }
+        if let Some(pid) = pane_id {
+            validate_identifier("pane_id", pid)?;
+        }
+
+        let role = parse_actor_role(role_str)?;
+        if role == ActorRole::Operator {
+            return Err(TeamLoomError::InvalidInput(
+                "operator is a human credential, not a daemon seat".to_string(),
+            ));
+        }
+        let state = parse_seat_state(state_str)?;
+        let (quota_until_ms, quota_parse_failed) =
+            parse_optional_quota_timestamp(quota_until_iso_or_ms);
+
+        let conn = self.lock_conn()?;
+        let tx = conn.unchecked_transaction()?;
+
+        let leader_epoch: u64 =
+            tx.query_row("SELECT leader_epoch FROM meta WHERE id = 1", [], |r| {
+                let v: i64 = r.get(0)?;
+                Ok(u64::try_from(v).unwrap_or(1))
+            })?;
+
+        let existing_num: Option<(u32, u64)> = tx
+            .query_row(
+                "SELECT team_num, epoch FROM teams WHERE team_name = ?1",
+                params![team_name],
+                |r| {
+                    let n: u32 = r.get(0)?;
+                    let e: i64 = r.get(1)?;
+                    Ok((n, u64::try_from(e).unwrap_or(1)))
+                },
+            )
+            .optional()?;
+
+        let provisional_num = existing_num.map_or(u32::MAX - 1, |(n, _)| n);
+        let eff_epoch =
+            candidate_epoch.unwrap_or_else(|| existing_num.map_or(leader_epoch, |(_, e)| e));
+
+        let active_header = Self::active_role_holder_tx(&tx, "pm-header", now_ms)?;
+        let active_pair = Self::active_role_holder_tx(&tx, "pm-pair", now_ms)?;
+        let eff_state = effective_seat_state(state, quota_until_ms, quota_parse_failed, now_ms);
+        let candidate_active = !matches!(eff_state, SeatState::Paused | SeatState::Retired);
+
+        validate_seat_upsert(
+            active_header,
+            active_pair,
+            leader_epoch,
+            provisional_num,
+            role,
+            candidate_active,
+            eff_epoch,
+        )
+        .map_err(TeamLoomError::SeatViolation)?;
+
+        let token_hash = seat_token
+            .filter(|s| !s.is_empty())
+            .map(|s| sha256_hex(s.as_bytes()));
+
+        if existing_num.is_some() {
+            tx.execute(
+                "UPDATE teams
+                 SET role = ?1, host = ?2, client = ?3, session_id = COALESCE(?4, session_id),
+                     pane_id = COALESCE(?5, pane_id), worktree = COALESCE(?6, worktree),
+                     state = ?7, quota_until_ms = ?8, quota_parse_failed = ?9,
+                     epoch = ?10, seat_token_sha256 = COALESCE(?11, seat_token_sha256),
+                     updated_ms = ?12
+                 WHERE team_name = ?13",
+                params![
+                    format_actor_role(role),
+                    host,
+                    client,
+                    session_id,
+                    pane_id,
+                    worktree,
+                    format_seat_state(state),
+                    quota_until_ms.and_then(|v| i64::try_from(v).ok()),
+                    i32::from(quota_parse_failed),
+                    i64::try_from(eff_epoch).unwrap_or(i64::MAX),
+                    token_hash,
+                    i64::try_from(now_ms).unwrap_or(i64::MAX),
+                    team_name,
+                ],
+            )?;
+        } else {
+            tx.execute(
+                "INSERT INTO teams (
+                    team_name, role, host, client, session_id, pane_id, worktree,
+                    state, quota_until_ms, quota_parse_failed, epoch, seat_token_sha256, updated_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                params![
+                    team_name,
+                    format_actor_role(role),
+                    host,
+                    client,
+                    session_id,
+                    pane_id,
+                    worktree,
+                    format_seat_state(state),
+                    quota_until_ms.and_then(|v| i64::try_from(v).ok()),
+                    i32::from(quota_parse_failed),
+                    i64::try_from(eff_epoch).unwrap_or(i64::MAX),
+                    token_hash,
+                    i64::try_from(now_ms).unwrap_or(i64::MAX),
+                ],
+            )?;
+        }
+
+        Self::append_audit_tx(
+            &tx,
+            "seat",
+            team_name,
+            team_name,
+            serde_json::json!({
+                "action": "upsert_seat",
+                "role": format_actor_role(role),
+                "state": format_seat_state(eff_state),
+                "epoch": eff_epoch,
+            }),
+            now_ms,
+        )?;
+        let rec = Self::load_seat_tx(&tx, team_name, now_ms)?;
+        tx.commit()?;
+        Ok(rec)
+    }
+
+    /// List all registered seats with `QuotaCooldown` automatically normalized at `now_ms` (`C18`).
+    pub fn list_seats(&self, now_ms: u64) -> Result<Vec<SeatRecord>, TeamLoomError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT team_num, team_name, role, host, client, session_id, pane_id, worktree,
+                    state, quota_until_ms, quota_parse_failed, epoch, updated_ms
+             FROM teams ORDER BY team_num ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let raw_state: String = r.get(8)?;
+            let q_ms: Option<i64> = r.get(9)?;
+            let q_fail: i32 = r.get(10)?;
+            let epoch_i: i64 = r.get(11)?;
+            let upd_i: i64 = r.get(12)?;
+            let parsed_state = parse_seat_state(&raw_state).unwrap_or(SeatState::Idle);
+            let q_u64 = q_ms.and_then(|v| u64::try_from(v).ok());
+            let eff = effective_seat_state(parsed_state, q_u64, q_fail != 0, now_ms);
+            Ok(SeatRecord {
+                team_num: r.get(0)?,
+                team_name: r.get(1)?,
+                role: r.get(2)?,
+                host: r.get(3)?,
+                client: r.get(4)?,
+                session_id: r.get(5)?,
+                pane_id: r.get(6)?,
+                worktree: r.get(7)?,
+                state: format_seat_state(eff).to_string(),
+                quota_until_ms: q_u64,
+                epoch: u64::try_from(epoch_i).unwrap_or(1),
+                updated_ms: u64::try_from(upd_i).unwrap_or(0),
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Execute an atomic, fenced `pm-header` or `pm-pair` handoff (`C16`, `N3`, `N4`, `I4`, `I5`, `T7`).
+    pub fn handoff_pm_role(
+        &self,
+        handoff_is_header: bool,
+        initiator_team: Option<&str>,
+        initiator_is_operator: bool,
+        from_team: &str,
+        to_team: &str,
+        now_ms: u64,
+    ) -> Result<u64, TeamLoomError> {
+        let conn = self.lock_conn()?;
+        let tx = conn.unchecked_transaction()?;
+
+        let leader_epoch: u64 =
+            tx.query_row("SELECT leader_epoch FROM meta WHERE id = 1", [], |r| {
+                let v: i64 = r.get(0)?;
+                Ok(u64::try_from(v).unwrap_or(1))
+            })?;
+
+        let from_snap = Self::load_seat_snapshot_tx(&tx, from_team)?;
+        let to_snap = Self::load_seat_snapshot_tx(&tx, to_team)?;
+
+        let (init_num, init_role) = if initiator_is_operator {
+            (0, ActorRole::Operator)
+        } else {
+            let Some(init_name) = initiator_team else {
+                return Err(TeamLoomError::Unauthorized(
+                    "missing handoff initiator identity".to_string(),
+                ));
+            };
+            let snap = Self::load_seat_snapshot_tx(&tx, init_name)?;
+            (snap.team_id, snap.role)
+        };
+
+        let tr = step_role_handoff(
+            handoff_is_header,
+            init_num,
+            init_role,
+            from_snap,
+            to_snap,
+            leader_epoch,
+            now_ms,
+        )
+        .map_err(TeamLoomError::SeatViolation)?;
+
+        tx.execute(
+            "UPDATE meta SET leader_epoch = ?1 WHERE id = 1",
+            params![i64::try_from(tr.new_leader_epoch).unwrap_or(i64::MAX)],
+        )?;
+        tx.execute(
+            "UPDATE teams SET role = ?1, state = ?2, updated_ms = ?3 WHERE team_num = ?4",
+            params![
+                format_actor_role(tr.outgoing_new_role),
+                format_seat_state(tr.outgoing_new_state),
+                i64::try_from(now_ms).unwrap_or(i64::MAX),
+                from_snap.team_id,
+            ],
+        )?;
+        tx.execute(
+            "UPDATE teams SET role = ?1, state = ?2, epoch = ?3, updated_ms = ?4 WHERE team_num = ?5",
+            params![
+                format_actor_role(tr.incoming_new_role),
+                format_seat_state(tr.incoming_new_state),
+                i64::try_from(tr.new_leader_epoch).unwrap_or(i64::MAX),
+                i64::try_from(now_ms).unwrap_or(i64::MAX),
+                to_snap.team_id,
+            ],
+        )?;
+
+        Self::append_audit_tx(
+            &tx,
+            "seat",
+            initiator_team.unwrap_or("operator"),
+            to_team,
+            serde_json::json!({
+                "action": "handoff_pm_role",
+                "role": if handoff_is_header { "pm-header" } else { "pm-pair" },
+                "from": from_team,
+                "to": to_team,
+                "new_leader_epoch": tr.new_leader_epoch,
+            }),
+            now_ms,
+        )?;
+        tx.commit()?;
+        Ok(tr.new_leader_epoch)
+    }
+
+    /// Select a non-quota-blocked reviewer route (`LAW-02`).
+    pub fn route_reviewer(
+        &self,
+        primary_blocked: bool,
+        claude_blocked: bool,
+        agy_blocked: bool,
+    ) -> Result<ReviewerRoute, TeamLoomError> {
+        select_reviewer_route(primary_blocked, claude_blocked, agy_blocked)
+            .map_err(TeamLoomError::SeatViolation)
+    }
+
+    // -------------------------------------------------------------------------
+    // Shared Workspace Artifact Sync & Immutability (`C15`)
+    // -------------------------------------------------------------------------
+
+    /// Atomically store an artifact under `shared_dir` with path confinement and SHA-256 immutability (`C15`).
+    pub fn put_shared_artifact(
+        &self,
+        rel_path: &str,
+        content: &[u8],
+    ) -> Result<AttachmentRef, TeamLoomError> {
+        validate_shared_rel_path(rel_path)?;
+        let full_path = self.shared_dir.join(rel_path);
+        let digest_hex = sha256_hex(content);
+        if full_path.exists() {
+            let existing = fs::read(&full_path)?;
+            if !verify_sha256_match(&digest_hex, &existing) {
+                return Err(TeamLoomError::Conflict(format!(
+                    "immutable shared artifact '{rel_path}' already exists with a different SHA-256"
+                )));
+            }
+            return Ok(AttachmentRef {
+                name: rel_path.to_string(),
+                schema: "application/octet-stream".to_string(),
+                rel_path: rel_path.to_string(),
+                sha256: digest_hex,
+                bytes: u64::try_from(content.len()).unwrap_or(0),
+            });
+        }
+        if let Some(parent) = full_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp_path = full_path.with_extension(format!("tmp.{}", Uuid::new_v4()));
+        fs::write(&tmp_path, content)?;
+        fs::rename(&tmp_path, &full_path)?;
+        Ok(AttachmentRef {
+            name: rel_path.to_string(),
+            schema: "application/octet-stream".to_string(),
+            rel_path: rel_path.to_string(),
+            sha256: digest_hex,
+            bytes: u64::try_from(content.len()).unwrap_or(0),
+        })
+    }
+
+    /// Read a confined shared artifact, optionally verifying its expected SHA-256 (`C15`).
+    pub fn get_shared_artifact(
+        &self,
+        rel_path: &str,
+        expected_sha256: Option<&str>,
+    ) -> Result<Vec<u8>, TeamLoomError> {
+        validate_shared_rel_path(rel_path)?;
+        let full_path = self.shared_dir.join(rel_path);
+        if !full_path.exists() {
+            return Err(TeamLoomError::NotFound(format!(
+                "shared artifact '{rel_path}' not found"
+            )));
+        }
+        let bytes = fs::read(&full_path)?;
+        if let Some(exp) = expected_sha256 {
+            if !verify_sha256_match(exp, &bytes) {
+                return Err(TeamLoomError::Conflict(format!(
+                    "shared artifact '{rel_path}' failed SHA-256 immutability verification"
+                )));
+            }
+        }
+        Ok(bytes)
+    }
+
+    // -------------------------------------------------------------------------
+    // Duplex Hybrid-A2A-Queue (`C8..C15`, `N1`, `N5..N7`, `I2`, `I12`)
+    // -------------------------------------------------------------------------
+
+    /// Enqueue a Duplex A2A envelope with English-only + secret guards, sender-scoped idempotency,
+    /// attachment digest verification (`C15`), and role-seat or direct-team addressing (`N1`, `N5`).
+    pub fn send_a2a(
+        &self,
+        req: SendA2aRequest,
+        now_ms: u64,
+    ) -> Result<A2aMessageRecord, TeamLoomError> {
+        validate_identifier("from_team", &req.from_team)?;
+        let msg_kind = parse_a2a_kind(&req.kind)?;
+        if let Some(idem) = &req.idempotency_key {
+            validate_identifier("idempotency_key", idem)?;
+        }
+        if let Some(parent_id) = &req.in_reply_to {
+            validate_identifier("in_reply_to", parent_id)?;
+        }
+        validate_english_a2a_text("subject", &req.subject, false)?;
+        validate_english_a2a_text("body_en", &req.body_en, true)?;
+
+        let (target_kind, target_value) = match (&req.to_team, &req.to_role_seat) {
+            (Some(team), None) => {
+                validate_identifier("to_team", team)?;
+                ("team".to_string(), team.clone())
+            }
+            (None, Some(role_s)) => {
+                let r = parse_actor_role(role_s)?;
+                if !matches!(r, ActorRole::PmHeader | ActorRole::PmPair) {
+                    return Err(TeamLoomError::InvalidInput(
+                        "to_role_seat must be 'pm-header' or 'pm-pair'".to_string(),
+                    ));
+                }
+                ("role".to_string(), format_actor_role(r).to_string())
+            }
+            _ => {
+                return Err(TeamLoomError::InvalidInput(
+                    "specify exactly one of to_team or to_role_seat".to_string(),
+                ));
+            }
+        };
+
+        for att in &req.attachments {
+            validate_identifier("attachment.name", &att.name)?;
+            validate_shared_rel_path(&att.rel_path)?;
+            let bytes = self.get_shared_artifact(&att.rel_path, Some(&att.sha256))?;
+            if u64::try_from(bytes.len()).unwrap_or(0) != att.bytes {
+                return Err(TeamLoomError::Conflict(format!(
+                    "attachment '{}' byte length mismatch",
+                    att.rel_path
+                )));
+            }
+        }
+
+        let attachments_json = serde_json::to_string(&req.attachments)
+            .map_err(|e| TeamLoomError::InvalidInput(e.to_string()))?;
+        let canonical_payload = serde_json::json!({
+            "from": req.from_team,
+            "target_kind": target_kind,
+            "target_value": target_value,
+            "kind": format_a2a_kind(msg_kind),
+            "in_reply_to": req.in_reply_to,
+            "subject": req.subject,
+            "body_en": req.body_en,
+            "attachments": req.attachments,
+        });
+        let canonical_bytes = serde_json::to_vec(&canonical_payload)
+            .map_err(|e| TeamLoomError::InvalidInput(e.to_string()))?;
+        let envelope_sha256 = sha256_hex(&canonical_bytes);
+        let payload_hash_u64 = nonzero_digest_u64(&canonical_bytes);
+
+        let conn = self.lock_conn()?;
+        let tx = conn.unchecked_transaction()?;
+
+        let sender_snap = Self::load_seat_snapshot_tx(&tx, &req.from_team)?;
+        if target_kind == "team" {
+            let _ = Self::load_seat_snapshot_tx(&tx, &target_value)?;
+        }
+
+        if let Some(idem_key) = &req.idempotency_key {
+            let existing: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT msg_id, payload_hash_u64 FROM a2a_messages
+                     WHERE from_team = ?1 AND idempotency_key = ?2",
+                    params![req.from_team, idem_key],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let existing_hash = existing.as_ref().and_then(|(_, h)| h.parse::<u64>().ok());
+            match resolve_idempotency(existing_hash, payload_hash_u64) {
+                IdempotencyOutcome::FreshInsert => {}
+                IdempotencyOutcome::DeduplicatedExisting => {
+                    if let Some((existing_msg_id, _)) = existing {
+                        let rec = Self::load_a2a_by_id_tx(&tx, &existing_msg_id)?;
+                        tx.commit()?;
+                        return Ok(rec);
+                    }
+                }
+                IdempotencyOutcome::ConflictPayloadMismatch => {
+                    return Err(TeamLoomError::Conflict(format!(
+                        "idempotency key '{idem_key}' reused by '{}' with mismatched payload",
+                        req.from_team
+                    )));
+                }
+            }
+        }
+
+        let msg_id = Uuid::new_v4().to_string();
+        let mut thread_id = msg_id.clone();
+
+        if let Some(parent_id) = &req.in_reply_to {
+            let parent = Self::load_a2a_by_id_tx(&tx, parent_id)?;
+            thread_id = parent.thread_id.clone();
+            let parent_kind = parse_a2a_kind(&parent.kind)?;
+            let parent_target = Self::resolve_envelope_target_tx(&tx, &parent)?;
+            let active_for_role =
+                Self::is_active_role_holder_tx(&tx, sender_snap.team_id, sender_snap.role, now_ms)?;
+            let (settles_parent, is_substantive) = evaluate_reply_settlement(
+                parent_target,
+                parent_kind,
+                sender_snap.team_id,
+                sender_snap.role,
+                active_for_role,
+                msg_kind,
+            );
+            if settles_parent {
+                tx.execute(
+                    "UPDATE a2a_messages
+                     SET status = 'acked', durably_settled = 1, acked_ms = COALESCE(acked_ms, ?1),
+                         replied_msg_id = CASE WHEN ?2 != 0 THEN ?3 ELSE replied_msg_id END
+                     WHERE msg_id = ?4",
+                    params![
+                        i64::try_from(now_ms).unwrap_or(i64::MAX),
+                        i32::from(is_substantive),
+                        msg_id,
+                        parent_id,
+                    ],
+                )?;
+            }
+        }
+
+        let ttl = if req.ttl_ms == 0 {
+            86_400_000
+        } else {
+            req.ttl_ms
+        };
+        let expires_ms = now_ms.saturating_add(ttl);
+
+        tx.execute(
+            "INSERT INTO a2a_messages (
+                msg_id, thread_id, in_reply_to, from_team, target_kind, target_value, kind,
+                idempotency_key, subject, body_en, attachments_json, envelope_sha256,
+                payload_hash_u64, status, durably_settled, lease_until_ms, expires_ms,
+                wake_pending, created_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'queued', 0, NULL, ?14, ?15, ?16)",
+            params![
+                msg_id,
+                thread_id,
+                req.in_reply_to,
+                req.from_team,
+                target_kind,
+                target_value,
+                format_a2a_kind(msg_kind),
+                req.idempotency_key,
+                req.subject,
+                req.body_en,
+                attachments_json,
+                envelope_sha256,
+                payload_hash_u64.to_string(),
+                i64::try_from(expires_ms).unwrap_or(i64::MAX),
+                i32::from(req.request_wake),
+                i64::try_from(now_ms).unwrap_or(i64::MAX),
+            ],
+        )?;
+
+        Self::append_audit_tx(
+            &tx,
+            "a2a",
+            &req.from_team,
+            &msg_id,
+            serde_json::json!({
+                "action": "send_a2a",
+                "target_kind": target_kind,
+                "target_value": target_value,
+                "kind": format_a2a_kind(msg_kind),
+            }),
+            now_ms,
+        )?;
+        let rec = Self::load_a2a_by_id_tx(&tx, &msg_id)?;
+        tx.commit()?;
+        Ok(rec)
+    }
+
+    /// Pull inbox messages for `team_name` (including seat-addressed messages when `team_name`
+    /// currently holds `pm-header` or `pm-pair`!), optionally leasing unread items for `lease_ms` (`C10`, `C12`, `N5`).
+    pub fn pull_inbox(
+        &self,
+        team_name: &str,
+        unread_only: bool,
+        lease_ms: Option<u64>,
+        limit: usize,
+        now_ms: u64,
+    ) -> Result<Vec<A2aMessageRecord>, TeamLoomError> {
+        validate_identifier("team_name", team_name)?;
+        let conn = self.lock_conn()?;
+        let tx = conn.unchecked_transaction()?;
+        let snap = Self::load_seat_snapshot_tx(&tx, team_name)?;
+        let active_role_str = if matches!(snap.role, ActorRole::PmHeader | ActorRole::PmPair)
+            && Self::is_active_role_holder_tx(&tx, snap.team_id, snap.role, now_ms)?
+        {
+            Some(format_actor_role(snap.role).to_string())
+        } else {
+            None
+        };
+
+        let mut stmt = tx.prepare(
+            "SELECT msg_id FROM a2a_messages
+             WHERE (target_kind = 'team' AND target_value = ?1)
+                OR (?2 IS NOT NULL AND target_kind = 'role' AND target_value = ?2)
+             ORDER BY seq ASC",
+        )?;
+        let ids: Vec<String> = stmt
+            .query_map(params![team_name, active_role_str], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+
+        let mut out = Vec::new();
+        for id in ids {
+            if out.len() >= limit.max(1) {
+                break;
+            }
+            let rec = Self::load_a2a_by_id_tx(&tx, &id)?;
+            if unread_only {
+                let st = parse_message_status(&rec.status);
+                let visible = is_visible_in_unread_inbox(
+                    st,
+                    rec.durably_settled,
+                    rec.expires_ms,
+                    rec.lease_until_ms,
+                    now_ms,
+                );
+                if !visible {
+                    continue;
+                }
+                if let Some(lms) = lease_ms.filter(|v| *v > 0) {
+                    let until = now_ms.saturating_add(lms);
+                    tx.execute(
+                        "UPDATE a2a_messages
+                         SET status = 'delivered', lease_until_ms = ?1
+                         WHERE msg_id = ?2",
+                        params![i64::try_from(until).unwrap_or(i64::MAX), id],
+                    )?;
+                    out.push(Self::load_a2a_by_id_tx(&tx, &id)?);
+                    continue;
+                }
+            }
+            out.push(rec);
+        }
+        tx.commit()?;
+        Ok(out)
+    }
+
+    /// Explicitly acknowledge an A2A message; enforced by Verus `evaluate_reply_settlement` so
+    /// non-recipients cannot ack (`N1`) and `Dispatch` envelopes require a `Result` reply (`I12`)!
+    pub fn ack_a2a(
+        &self,
+        msg_id: &str,
+        actor_team: &str,
+        now_ms: u64,
+    ) -> Result<A2aMessageRecord, TeamLoomError> {
+        validate_identifier("msg_id", msg_id)?;
+        validate_identifier("actor_team", actor_team)?;
+        let conn = self.lock_conn()?;
+        let tx = conn.unchecked_transaction()?;
+        let msg = Self::load_a2a_by_id_tx(&tx, msg_id)?;
+        let actor_snap = Self::load_seat_snapshot_tx(&tx, actor_team)?;
+        let target = Self::resolve_envelope_target_tx(&tx, &msg)?;
+        let parent_kind = parse_a2a_kind(&msg.kind)?;
+        let is_active_holder =
+            Self::is_active_role_holder_tx(&tx, actor_snap.team_id, actor_snap.role, now_ms)?;
+        let (settles, _) = evaluate_reply_settlement(
+            target,
+            parent_kind,
+            actor_snap.team_id,
+            actor_snap.role,
+            is_active_holder,
+            A2aMessageKind::Ack,
+        );
+        if !settles {
+            if parent_kind == A2aMessageKind::Dispatch {
+                return Err(TeamLoomError::Conflict(
+                    "a 'dispatch' envelope can only be settled by a 'result' or 'decision' reply, never pure ack"
+                        .to_string(),
+                ));
+            }
+            return Err(TeamLoomError::Forbidden(format!(
+                "seat '{actor_team}' is not the authorized addressee of message '{msg_id}'"
+            )));
+        }
+
+        tx.execute(
+            "UPDATE a2a_messages
+             SET status = 'acked', durably_settled = 1, acked_ms = ?1
+             WHERE msg_id = ?2",
+            params![i64::try_from(now_ms).unwrap_or(i64::MAX), msg_id],
+        )?;
+        let updated = Self::load_a2a_by_id_tx(&tx, msg_id)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Record whether a terminal wake injection succeeded; failed wakes stay `wake_pending = true` (`C13`).
+    pub fn record_wake_attempt(&self, msg_id: &str, delivered: bool) -> Result<(), TeamLoomError> {
+        if !delivered {
+            return Ok(());
+        }
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "UPDATE a2a_messages SET wake_pending = 0, status = CASE WHEN status = 'queued' THEN 'delivered' ELSE status END
+             WHERE msg_id = ?1",
+            params![msg_id],
+        )?;
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // PR Gate-Loop Circuit Breaker (`LAW-01`, `LAW-02`, `LAW-04`, `C1..C8`, `T1..T6`, `T11`, `T12`)
+    // -------------------------------------------------------------------------
+
+    /// Register a new PR circuit backed by Verus `init_circuit` (`C3`, `C8`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_pr_circuit(
+        &self,
+        pr_number: u32,
+        caller_team: Option<&str>,
+        caller_is_operator: bool,
+        owner_team: &str,
+        head_sha: &str,
+        base_sha: &str,
+        diff_bytes: &[u8],
+        initial_objections: u32,
+        default_max_objections: u32,
+        requested_max_objections: Option<u32>,
+        max_judge_grants: u32,
+        now_ms: u64,
+    ) -> Result<PrCircuitRecord, TeamLoomError> {
+        if pr_number == 0 {
+            return Err(TeamLoomError::InvalidInput(
+                "pr_number must be >= 1".to_string(),
+            ));
+        }
+        validate_git_oid("head_sha", head_sha)?;
+        validate_git_oid("base_sha", base_sha)?;
+        let (patch_hash, patch_id) = compute_verbatim_patch_id(diff_bytes)?;
+        let head_id = nonzero_digest_u64(head_sha.as_bytes());
+        let base_id = nonzero_digest_u64(base_sha.as_bytes());
+
+        let conn = self.lock_conn()?;
+        let tx = conn.unchecked_transaction()?;
+
+        let exists: Option<u32> = tx
+            .query_row(
+                "SELECT pr_number FROM pr_circuits WHERE pr_number = ?1",
+                params![pr_number],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if exists.is_some() {
+            return Err(TeamLoomError::Conflict(format!(
+                "PR #{pr_number} circuit already exists; use sync-head or review commands"
+            )));
+        }
+
+        let owner_snap = Self::load_seat_snapshot_tx(&tx, owner_team)?;
+        let active_header = Self::active_role_holder_tx(&tx, "pm-header", now_ms)?.unwrap_or(0);
+        let (caller_num, caller_role) =
+            Self::resolve_actor_tx(&tx, caller_team, caller_is_operator)?;
+
+        let outcome = init_circuit(InitialCircuitInput {
+            caller_team: caller_num,
+            caller_role,
+            active_pm_header: active_header,
+            owner_team: owner_snap.team_id,
+            head_id,
+            base_id,
+            patch_id,
+            initial_objections,
+            default_max_objections,
+            requested_max_objections,
+            max_judge_grants,
+            ci_state: CiState::Pending,
+            verifier_team: None,
+            verifier_verdict: GateVerdict::Pending,
+            delivery_team: None,
+            delivery_verdict: GateVerdict::Pending,
+        })
+        .map_err(TeamLoomError::CircuitViolation)?;
+
+        Self::save_circuit_tx(
+            &tx,
+            pr_number,
+            owner_team,
+            head_sha,
+            base_sha,
+            &patch_hash,
+            None,
+            None,
+            None,
+            None,
+            outcome.state,
+            now_ms,
+        )?;
+        Self::append_audit_tx(
+            &tx,
+            "circuit",
+            caller_team.unwrap_or("operator"),
+            &pr_number.to_string(),
+            serde_json::json!({
+                "action": "register_pr_circuit",
+                "head_sha": head_sha,
+                "patch_hash": patch_hash,
+                "status": format_circuit_status(outcome.state.status),
+            }),
+            now_ms,
+        )?;
+        let rec = Self::load_circuit_record_tx(&tx, pr_number)?;
+        tx.commit()?;
+        if outcome.tripped_now {
+            return Err(TeamLoomError::TrippedGateLoop {
+                pr_number,
+                objection_count: outcome.state.objection_count,
+                max_objections: outcome.state.max_objections,
+            });
+        }
+        Ok(rec)
+    }
+
+    /// Synchronize observed PR head, target base, and `git patch-id --verbatim` diff (`C2a`, `C4`, `N8`, `I3`).
+    pub fn sync_pr_head(
+        &self,
+        pr_number: u32,
+        new_head_sha: &str,
+        new_base_sha: &str,
+        diff_bytes: &[u8],
+        now_ms: u64,
+    ) -> Result<PrCircuitRecord, TeamLoomError> {
+        validate_git_oid("new_head_sha", new_head_sha)?;
+        validate_git_oid("new_base_sha", new_base_sha)?;
+        let (new_patch_hash, new_patch_id) = compute_verbatim_patch_id(diff_bytes)?;
+        let new_head_id = nonzero_digest_u64(new_head_sha.as_bytes());
+        let new_base_id = nonzero_digest_u64(new_base_sha.as_bytes());
+
+        let conn = self.lock_conn()?;
+        let tx = conn.unchecked_transaction()?;
+        let loaded = Self::load_circuit_full_tx(&tx, pr_number)?;
+
+        let outcome = step_sync_head(loaded.formal, new_head_id, new_base_id, new_patch_id)
+            .map_err(TeamLoomError::CircuitViolation)?;
+
+        let ver_name = if outcome.state.verifier_team.is_some() {
+            loaded.record.verifier_team.as_deref()
+        } else {
+            None
+        };
+        let del_name = if outcome.state.delivery_team.is_some() {
+            loaded.record.delivery_team.as_deref()
+        } else {
+            None
+        };
+
+        Self::save_circuit_tx(
+            &tx,
+            pr_number,
+            &loaded.record.owner_team,
+            new_head_sha,
+            new_base_sha,
+            &new_patch_hash,
+            ver_name,
+            del_name,
+            loaded.record.residual_accepted_patch_hash.as_deref(),
+            loaded.record.merge_commit_sha.as_deref(),
+            outcome.state,
+            now_ms,
+        )?;
+        Self::append_audit_tx(
+            &tx,
+            "circuit",
+            "repo-sync",
+            &pr_number.to_string(),
+            serde_json::json!({
+                "action": "sync_pr_head",
+                "new_head_sha": new_head_sha,
+                "new_base_sha": new_base_sha,
+                "new_patch_hash": new_patch_hash,
+                "patch_preserved": new_patch_id == loaded.formal.patch_id,
+            }),
+            now_ms,
+        )?;
+        let rec = Self::load_circuit_record_tx(&tx, pr_number)?;
+        tx.commit()?;
+        Ok(rec)
+    }
+
+    /// Record CI rollup bound strictly to `target_head_sha == current.head_sha` (`C4`, `N2`).
+    pub fn record_pr_ci(
+        &self,
+        pr_number: u32,
+        target_head_sha: &str,
+        ci_state_str: &str,
+        now_ms: u64,
+    ) -> Result<PrCircuitRecord, TeamLoomError> {
+        validate_git_oid("target_head_sha", target_head_sha)?;
+        let ci = parse_ci_state(ci_state_str)?;
+        let target_head_id = nonzero_digest_u64(target_head_sha.as_bytes());
+
+        let conn = self.lock_conn()?;
+        let tx = conn.unchecked_transaction()?;
+        let loaded = Self::load_circuit_full_tx(&tx, pr_number)?;
+        if target_head_sha != loaded.record.head_sha {
+            return Err(TeamLoomError::CircuitViolation(
+                teamloom_formal::circuit::CircuitError::StaleCommitTarget,
+            ));
+        }
+
+        let outcome = step_record_ci(loaded.formal, target_head_id, ci)
+            .map_err(TeamLoomError::CircuitViolation)?;
+
+        Self::save_circuit_tx(
+            &tx,
+            pr_number,
+            &loaded.record.owner_team,
+            &loaded.record.head_sha,
+            &loaded.record.base_sha,
+            &loaded.record.patch_hash,
+            loaded.record.verifier_team.as_deref(),
+            loaded.record.delivery_team.as_deref(),
+            loaded.record.residual_accepted_patch_hash.as_deref(),
+            loaded.record.merge_commit_sha.as_deref(),
+            outcome.state,
+            now_ms,
+        )?;
+        Self::append_audit_tx(
+            &tx,
+            "circuit",
+            "ci",
+            &pr_number.to_string(),
+            serde_json::json!({
+                "action": "record_pr_ci",
+                "target_head_sha": target_head_sha,
+                "ci_state": format_ci_state(ci),
+            }),
+            now_ms,
+        )?;
+        let rec = Self::load_circuit_record_tx(&tx, pr_number)?;
+        tx.commit()?;
+        Ok(rec)
+    }
+
+    /// Record an independent verifier or delivery review verdict bound to `target_patch_hash`
+    /// (`C1`, `C2a`, `C4`, `C8`, `N2`).
+    ///
+    /// **Commit-before-error (`C1`, `T1`)**: When a `Hold` exceeds `max_objections`, SQLite commits
+    /// `TrippedGateLoop` and the audit event **before** returning `Err(TeamLoomError::TrippedGateLoop)`.
+    pub fn record_pr_review(
+        &self,
+        pr_number: u32,
+        is_delivery_gate: bool,
+        reviewer_team: &str,
+        target_patch_hash: &str,
+        verdict_str: &str,
+        now_ms: u64,
+    ) -> Result<PrCircuitRecord, TeamLoomError> {
+        validate_identifier("reviewer_team", reviewer_team)?;
+        validate_git_oid("target_patch_hash", target_patch_hash)?;
+        let verdict = parse_gate_verdict(verdict_str)?;
+        let target_patch_id = nonzero_digest_u64(target_patch_hash.as_bytes());
+
+        let conn = self.lock_conn()?;
+        let tx = conn.unchecked_transaction()?;
+        let loaded = Self::load_circuit_full_tx(&tx, pr_number)?;
+        if target_patch_hash != loaded.record.patch_hash {
+            return Err(TeamLoomError::CircuitViolation(
+                teamloom_formal::circuit::CircuitError::StalePatchTarget,
+            ));
+        }
+
+        let reviewer_snap = Self::load_seat_snapshot_tx(&tx, reviewer_team)?;
+        let active_header = Self::active_role_holder_tx(&tx, "pm-header", now_ms)?.unwrap_or(0);
+        let was_tripped = loaded.formal.status == CircuitStatus::TrippedGateLoop;
+
+        let outcome = step_record_review(
+            loaded.formal,
+            active_header,
+            is_delivery_gate,
+            reviewer_snap.team_id,
+            target_patch_id,
+            verdict,
+        )
+        .map_err(TeamLoomError::CircuitViolation)?;
+
+        let ver_name = if !is_delivery_gate {
+            if verdict == GateVerdict::Pending {
+                None
+            } else {
+                Some(reviewer_team)
+            }
+        } else {
+            loaded.record.verifier_team.as_deref()
+        };
+        let del_name = if is_delivery_gate {
+            if verdict == GateVerdict::Pending {
+                None
+            } else {
+                Some(reviewer_team)
+            }
+        } else {
+            loaded.record.delivery_team.as_deref()
+        };
+
+        Self::save_circuit_tx(
+            &tx,
+            pr_number,
+            &loaded.record.owner_team,
+            &loaded.record.head_sha,
+            &loaded.record.base_sha,
+            &loaded.record.patch_hash,
+            ver_name,
+            del_name,
+            loaded.record.residual_accepted_patch_hash.as_deref(),
+            loaded.record.merge_commit_sha.as_deref(),
+            outcome.state,
+            now_ms,
+        )?;
+        Self::append_audit_tx(
+            &tx,
+            "circuit",
+            reviewer_team,
+            &pr_number.to_string(),
+            serde_json::json!({
+                "action": "record_pr_review",
+                "gate": if is_delivery_gate { "delivery" } else { "verifier" },
+                "verdict": format_gate_verdict(verdict),
+                "objection_count": outcome.state.objection_count,
+                "tripped_now": outcome.tripped_now,
+            }),
+            now_ms,
+        )?;
+        let rec = Self::load_circuit_record_tx(&tx, pr_number)?;
+        tx.commit()?;
+
+        if outcome.tripped_now && !was_tripped {
+            return Err(TeamLoomError::TrippedGateLoop {
+                pr_number,
+                objection_count: outcome.state.objection_count,
+                max_objections: outcome.state.max_objections,
+            });
+        }
+        Ok(rec)
+    }
+
+    /// Bounded Judge single-round override (`C2b`, `C2c`, `C5`, `T6`).
+    pub fn judge_grant_next_round(
+        &self,
+        pr_number: u32,
+        caller_team: Option<&str>,
+        caller_is_operator: bool,
+        rationale_en: &str,
+        now_ms: u64,
+    ) -> Result<PrCircuitRecord, TeamLoomError> {
+        let has_rationale = !rationale_en.trim().is_empty();
+        if has_rationale {
+            validate_english_a2a_text("rationale_en", rationale_en, true)?;
+        }
+        let conn = self.lock_conn()?;
+        let tx = conn.unchecked_transaction()?;
+        let loaded = Self::load_circuit_full_tx(&tx, pr_number)?;
+        let active_header = Self::active_role_holder_tx(&tx, "pm-header", now_ms)?.unwrap_or(0);
+        let (caller_num, caller_role) =
+            Self::resolve_actor_tx(&tx, caller_team, caller_is_operator)?;
+
+        let outcome = step_judge_grant_round(
+            loaded.formal,
+            caller_num,
+            caller_role,
+            active_header,
+            has_rationale,
+        )
+        .map_err(TeamLoomError::CircuitViolation)?;
+
+        Self::save_circuit_tx(
+            &tx,
+            pr_number,
+            &loaded.record.owner_team,
+            &loaded.record.head_sha,
+            &loaded.record.base_sha,
+            &loaded.record.patch_hash,
+            loaded.record.verifier_team.as_deref(),
+            loaded.record.delivery_team.as_deref(),
+            loaded.record.residual_accepted_patch_hash.as_deref(),
+            loaded.record.merge_commit_sha.as_deref(),
+            outcome.state,
+            now_ms,
+        )?;
+        Self::append_audit_tx(
+            &tx,
+            "circuit",
+            caller_team.unwrap_or("operator"),
+            &pr_number.to_string(),
+            serde_json::json!({
+                "action": "judge_grant_next_round",
+                "granted_objection": outcome.state.override_objection_granted,
+                "rationale": rationale_en,
+            }),
+            now_ms,
+        )?;
+        let rec = Self::load_circuit_record_tx(&tx, pr_number)?;
+        tx.commit()?;
+        Ok(rec)
+    }
+
+    /// Bounded Judge `accept_residuals` (`T6`, `T12`): waives a verifier `Hold` for `target_patch_hash`
+    /// ONLY (never waiving CI or delivery review!).
+    pub fn judge_accept_residuals(
+        &self,
+        pr_number: u32,
+        caller_team: Option<&str>,
+        caller_is_operator: bool,
+        target_patch_hash: &str,
+        rationale_en: &str,
+        now_ms: u64,
+    ) -> Result<PrCircuitRecord, TeamLoomError> {
+        validate_git_oid("target_patch_hash", target_patch_hash)?;
+        let has_rationale = !rationale_en.trim().is_empty();
+        if has_rationale {
+            validate_english_a2a_text("rationale_en", rationale_en, true)?;
+        }
+        let target_patch_id = nonzero_digest_u64(target_patch_hash.as_bytes());
+
+        let conn = self.lock_conn()?;
+        let tx = conn.unchecked_transaction()?;
+        let loaded = Self::load_circuit_full_tx(&tx, pr_number)?;
+        if target_patch_hash != loaded.record.patch_hash {
+            return Err(TeamLoomError::CircuitViolation(
+                teamloom_formal::circuit::CircuitError::StalePatchTarget,
+            ));
+        }
+        let active_header = Self::active_role_holder_tx(&tx, "pm-header", now_ms)?.unwrap_or(0);
+        let (caller_num, caller_role) =
+            Self::resolve_actor_tx(&tx, caller_team, caller_is_operator)?;
+
+        let outcome = step_judge_accept_residuals(
+            loaded.formal,
+            caller_num,
+            caller_role,
+            active_header,
+            target_patch_id,
+            has_rationale,
+        )
+        .map_err(TeamLoomError::CircuitViolation)?;
+
+        Self::save_circuit_tx(
+            &tx,
+            pr_number,
+            &loaded.record.owner_team,
+            &loaded.record.head_sha,
+            &loaded.record.base_sha,
+            &loaded.record.patch_hash,
+            loaded.record.verifier_team.as_deref(),
+            loaded.record.delivery_team.as_deref(),
+            Some(target_patch_hash),
+            loaded.record.merge_commit_sha.as_deref(),
+            outcome.state,
+            now_ms,
+        )?;
+        Self::append_audit_tx(
+            &tx,
+            "circuit",
+            caller_team.unwrap_or("operator"),
+            &pr_number.to_string(),
+            serde_json::json!({
+                "action": "judge_accept_residuals",
+                "target_patch_hash": target_patch_hash,
+                "rationale": rationale_en,
+            }),
+            now_ms,
+        )?;
+        let rec = Self::load_circuit_record_tx(&tx, pr_number)?;
+        tx.commit()?;
+        Ok(rec)
+    }
+
+    /// Check gated merge permission (`C6a`, `C8`, `T4`, `T5`), re-verifying four-eye independence
+    /// against the current `requester_team` at merge time!
+    pub fn request_merge_permit(
+        &self,
+        pr_number: u32,
+        requester_team: Option<&str>,
+        requester_is_operator: bool,
+        now_ms: u64,
+    ) -> Result<PrCircuitRecord, TeamLoomError> {
+        let conn = self.lock_conn()?;
+        let tx = conn.unchecked_transaction()?;
+        let loaded = Self::load_circuit_full_tx(&tx, pr_number)?;
+        let active_header = Self::active_role_holder_tx(&tx, "pm-header", now_ms)?.unwrap_or(0);
+        let (req_num, req_role) =
+            Self::resolve_actor_tx(&tx, requester_team, requester_is_operator)?;
+
+        check_request_merge_permit(loaded.formal, req_num, req_role, active_header)
+            .map_err(TeamLoomError::CircuitViolation)?;
+
+        Self::append_audit_tx(
+            &tx,
+            "circuit",
+            requester_team.unwrap_or("operator"),
+            &pr_number.to_string(),
+            serde_json::json!({
+                "action": "request_merge_permit",
+                "head_sha": loaded.record.head_sha,
+                "patch_hash": loaded.record.patch_hash,
+            }),
+            now_ms,
+        )?;
+        tx.commit()?;
+        Ok(loaded.record)
+    }
+
+    /// Always record an observed repository merge commit (`C6a`, `T11`), tagging `conforming` vs `out_of_band`.
+    pub fn observe_pr_merge(
+        &self,
+        pr_number: u32,
+        merged_head_sha: &str,
+        merge_commit_sha: &str,
+        now_ms: u64,
+    ) -> Result<PrCircuitRecord, TeamLoomError> {
+        validate_git_oid("merged_head_sha", merged_head_sha)?;
+        validate_git_oid("merge_commit_sha", merge_commit_sha)?;
+        let merged_head_id = nonzero_digest_u64(merged_head_sha.as_bytes());
+        let merge_commit_id = nonzero_digest_u64(merge_commit_sha.as_bytes());
+
+        let conn = self.lock_conn()?;
+        let tx = conn.unchecked_transaction()?;
+        let loaded = Self::load_circuit_full_tx(&tx, pr_number)?;
+        let active_header = Self::active_role_holder_tx(&tx, "pm-header", now_ms)?.unwrap_or(0);
+
+        // Ensure equality check in Verus matches exact 40-hex string comparison too.
+        let effective_merged_id = if merged_head_sha == loaded.record.head_sha {
+            loaded.formal.head_id
+        } else if merged_head_id == loaded.formal.head_id {
+            merged_head_id ^ 1
+        } else {
+            merged_head_id
+        };
+
+        let outcome = step_observe_merge(
+            loaded.formal,
+            effective_merged_id,
+            merge_commit_id,
+            active_header,
+        )
+        .map_err(TeamLoomError::CircuitViolation)?;
+
+        Self::save_circuit_tx(
+            &tx,
+            pr_number,
+            &loaded.record.owner_team,
+            merged_head_sha,
+            &loaded.record.base_sha,
+            &loaded.record.patch_hash,
+            loaded.record.verifier_team.as_deref(),
+            loaded.record.delivery_team.as_deref(),
+            loaded.record.residual_accepted_patch_hash.as_deref(),
+            Some(merge_commit_sha),
+            outcome.state,
+            now_ms,
+        )?;
+        Self::append_audit_tx(
+            &tx,
+            "circuit",
+            "repo-sync",
+            &pr_number.to_string(),
+            serde_json::json!({
+                "action": "observe_pr_merge",
+                "merged_head_sha": merged_head_sha,
+                "merge_commit_sha": merge_commit_sha,
+                "conformity": outcome.state.merge_conformity.map(format_merge_conformity),
+            }),
+            now_ms,
+        )?;
+        let rec = Self::load_circuit_record_tx(&tx, pr_number)?;
+        tx.commit()?;
+        Ok(rec)
+    }
+
+    /// Explicitly abandon an unmerged PR circuit (`T12`).
+    pub fn abandon_pr_circuit(
+        &self,
+        pr_number: u32,
+        caller_team: Option<&str>,
+        caller_is_operator: bool,
+        rationale_en: &str,
+        now_ms: u64,
+    ) -> Result<PrCircuitRecord, TeamLoomError> {
+        let has_rationale = !rationale_en.trim().is_empty();
+        if has_rationale {
+            validate_english_a2a_text("rationale_en", rationale_en, true)?;
+        }
+        let conn = self.lock_conn()?;
+        let tx = conn.unchecked_transaction()?;
+        let loaded = Self::load_circuit_full_tx(&tx, pr_number)?;
+        let active_header = Self::active_role_holder_tx(&tx, "pm-header", now_ms)?.unwrap_or(0);
+        let (caller_num, caller_role) =
+            Self::resolve_actor_tx(&tx, caller_team, caller_is_operator)?;
+
+        let outcome = step_abandon_circuit(
+            loaded.formal,
+            caller_num,
+            caller_role,
+            active_header,
+            has_rationale,
+        )
+        .map_err(TeamLoomError::CircuitViolation)?;
+
+        Self::save_circuit_tx(
+            &tx,
+            pr_number,
+            &loaded.record.owner_team,
+            &loaded.record.head_sha,
+            &loaded.record.base_sha,
+            &loaded.record.patch_hash,
+            loaded.record.verifier_team.as_deref(),
+            loaded.record.delivery_team.as_deref(),
+            loaded.record.residual_accepted_patch_hash.as_deref(),
+            loaded.record.merge_commit_sha.as_deref(),
+            outcome.state,
+            now_ms,
+        )?;
+        Self::append_audit_tx(
+            &tx,
+            "circuit",
+            caller_team.unwrap_or("operator"),
+            &pr_number.to_string(),
+            serde_json::json!({
+                "action": "abandon_pr_circuit",
+                "rationale": rationale_en,
+            }),
+            now_ms,
+        )?;
+        let rec = Self::load_circuit_record_tx(&tx, pr_number)?;
+        tx.commit()?;
+        Ok(rec)
+    }
+
+    /// List all tracked PR circuits.
+    pub fn list_pr_circuits(&self) -> Result<Vec<PrCircuitRecord>, TeamLoomError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare("SELECT pr_number FROM pr_circuits ORDER BY pr_number ASC")?;
+        let nums: Vec<u32> = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        let mut out = Vec::new();
+        for n in nums {
+            out.push(Self::load_circuit_record_tx(&conn, n)?);
+        }
+        Ok(out)
+    }
+
+    // -------------------------------------------------------------------------
+    // Constitutional Laws (`C7`) & Teamwork Runs (`N10`)
+    // -------------------------------------------------------------------------
+
+    /// Bilaterally ratify or upgrade a constitutional law (`C7a`, `C7b`, `T8`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn ratify_law(
+        &self,
+        law_id: &str,
+        new_version: u32,
+        title: &str,
+        body_en: &str,
+        header_team: &str,
+        pair_team: &str,
+        now_ms: u64,
+    ) -> Result<LawRecord, TeamLoomError> {
+        validate_identifier("law_id", law_id)?;
+        validate_english_a2a_text("title", title, false)?;
+        validate_english_a2a_text("body_en", body_en, true)?;
+
+        let conn = self.lock_conn()?;
+        let tx = conn.unchecked_transaction()?;
+        let h_snap = Self::load_seat_snapshot_tx(&tx, header_team)?;
+        let p_snap = Self::load_seat_snapshot_tx(&tx, pair_team)?;
+        let h_ok = h_snap.role == ActorRole::PmHeader
+            && Self::is_active_role_holder_tx(&tx, h_snap.team_id, ActorRole::PmHeader, now_ms)?;
+        let p_ok = p_snap.role == ActorRole::PmPair
+            && Self::is_active_role_holder_tx(&tx, p_snap.team_id, ActorRole::PmPair, now_ms)?;
+
+        let prior_ver: Option<u32> = tx
+            .query_row(
+                "SELECT version FROM harness_laws WHERE law_id = ?1",
+                params![law_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+
+        let ver = validate_law_ratification(
+            h_ok,
+            p_ok,
+            h_snap.team_id,
+            p_snap.team_id,
+            prior_ver,
+            new_version,
+        )
+        .map_err(TeamLoomError::GovernanceViolation)?;
+
+        tx.execute(
+            "INSERT INTO harness_laws (law_id, version, title, body_en, header_ratifier, pair_ratifier, ratified_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(law_id) DO UPDATE SET
+                 version = excluded.version,
+                 title = excluded.title,
+                 body_en = excluded.body_en,
+                 header_ratifier = excluded.header_ratifier,
+                 pair_ratifier = excluded.pair_ratifier,
+                 ratified_ms = excluded.ratified_ms",
+            params![
+                law_id,
+                ver,
+                title,
+                body_en,
+                header_team,
+                pair_team,
+                i64::try_from(now_ms).unwrap_or(i64::MAX),
+            ],
+        )?;
+        Self::append_audit_tx(
+            &tx,
+            "law",
+            header_team,
+            law_id,
+            serde_json::json!({
+                "version": ver,
+                "header_ratifier": header_team,
+                "pair_ratifier": pair_team,
+            }),
+            now_ms,
+        )?;
+        tx.commit()?;
+        Ok(LawRecord {
+            law_id: law_id.to_string(),
+            version: ver,
+            title: title.to_string(),
+            body_en: body_en.to_string(),
+            header_ratifier: header_team.to_string(),
+            pair_ratifier: pair_team.to_string(),
+            ratified_ms: now_ms,
+        })
+    }
+
+    /// Upsert a `teamwork_runs` orchestration state while enforcing terminal absorbing states (`N10`).
+    pub fn upsert_teamwork_run(
+        &self,
+        run_id: &str,
+        scope: &str,
+        mode: &str,
+        next_state_str: &str,
+        spec_json: &serde_json::Value,
+        now_ms: u64,
+    ) -> Result<String, TeamLoomError> {
+        validate_identifier("run_id", run_id)?;
+        validate_identifier("scope", scope)?;
+        let next_state = parse_teamwork_run_state(next_state_str)?;
+
+        let conn = self.lock_conn()?;
+        let tx = conn.unchecked_transaction()?;
+        let prior_raw: Option<String> = tx
+            .query_row(
+                "SELECT state FROM teamwork_runs WHERE run_id = ?1",
+                params![run_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let prior_state = match prior_raw {
+            Some(s) => Some(parse_teamwork_run_state(&s)?),
+            None => None,
+        };
+        let committed = validate_teamwork_run_transition(prior_state, next_state)
+            .map_err(TeamLoomError::GovernanceViolation)?;
+        let state_label = format_teamwork_run_state(committed);
+
+        tx.execute(
+            "INSERT INTO teamwork_runs (run_id, scope, mode, state, spec_json, updated_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(run_id) DO UPDATE SET
+                 state = excluded.state,
+                 spec_json = excluded.spec_json,
+                 updated_ms = excluded.updated_ms",
+            params![
+                run_id,
+                scope,
+                mode,
+                state_label,
+                serde_json::to_string(spec_json).unwrap_or_else(|_| "{}".to_string()),
+                i64::try_from(now_ms).unwrap_or(i64::MAX),
+            ],
+        )?;
+        tx.commit()?;
+        Ok(state_label.to_string())
+    }
+
+    // -------------------------------------------------------------------------
+    // Durable Tasks, Signals, Park/Sleep, & Code-Mode Replay Journal (`T10`, `I1`, `I2`)
+    // -------------------------------------------------------------------------
+
+    /// Create or fetch a durable orchestrated task.
+    pub fn create_durable_task(
+        &self,
+        task_id: &str,
+        owner_team: &str,
+        restart_limit: u32,
+        now_ms: u64,
+    ) -> Result<DurableTaskRecord, TeamLoomError> {
+        validate_identifier("task_id", task_id)?;
+        validate_identifier("owner_team", owner_team)?;
+        let conn = self.lock_conn()?;
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT OR IGNORE INTO durable_tasks (
+                task_id, owner_team, status, restarts, restart_limit,
+                wait_policy, wait_signals_json, wait_until_ms, last_wake_kind, updated_ms
+             ) VALUES (?1, ?2, 'runnable', 0, ?3, NULL, '[]', NULL, 'still_sleeping', ?4)",
+            params![
+                task_id,
+                owner_team,
+                restart_limit.max(1),
+                i64::try_from(now_ms).unwrap_or(i64::MAX),
+            ],
+        )?;
+        let rec = Self::load_durable_task_tx(&tx, task_id)?;
+        tx.commit()?;
+        Ok(rec)
+    }
+
+    /// Park a durable task on typed signals and/or deadline (`step_park_task` — `I1`).
+    pub fn park_durable_task(
+        &self,
+        task_id: &str,
+        policy: WaitPolicy,
+        wait_signals: Vec<(String, String)>,
+        until_ms: Option<u64>,
+        now_ms: u64,
+    ) -> Result<DurableTaskRecord, TeamLoomError> {
+        validate_identifier("task_id", task_id)?;
+        for (sname, skey) in &wait_signals {
+            validate_identifier("signal_name", sname)?;
+            validate_identifier("signal_key", skey)?;
+        }
+
+        let conn = self.lock_conn()?;
+        let tx = conn.unchecked_transaction()?;
+        let current = Self::load_durable_task_tx(&tx, task_id)?;
+        let cur_status = parse_durable_status(&current.status)?;
+
+        let mut available_count: u32 = 0;
+        let mut any_consumed_or_expired = false;
+        for (sname, skey) in &wait_signals {
+            let slot: Option<String> = tx
+                .query_row(
+                    "SELECT slot_state FROM durable_signals
+                     WHERE task_id = ?1 AND signal_name = ?2 AND signal_key = ?3",
+                    params![task_id, sname, skey],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match slot.as_deref() {
+                Some("available") => available_count = available_count.saturating_add(1),
+                Some("consumed" | "expired") => any_consumed_or_expired = true,
+                _ => {}
+            }
+        }
+
+        let total_signals = u32::try_from(wait_signals.len()).unwrap_or(u32::MAX);
+        let (next_status, wake_kind, next_restarts) = step_park_task(
+            cur_status,
+            total_signals,
+            available_count,
+            any_consumed_or_expired,
+            until_ms.is_some(),
+            policy,
+        )
+        .map_err(TeamLoomError::ParkViolation)?;
+
+        if wake_kind == WakeKind::EarlySignal {
+            for (sname, skey) in &wait_signals {
+                tx.execute(
+                    "UPDATE durable_signals SET slot_state = 'consumed', updated_ms = ?1
+                     WHERE task_id = ?2 AND signal_name = ?3 AND signal_key = ?4 AND slot_state = 'available'",
+                    params![
+                        i64::try_from(now_ms).unwrap_or(i64::MAX),
+                        task_id,
+                        sname,
+                        skey,
+                    ],
+                )?;
+                if policy == WaitPolicy::Any {
+                    break;
+                }
+            }
+        }
+
+        let keep_wait = next_status == DurableStatus::Sleeping;
+        let signals_json = if keep_wait {
+            serde_json::to_string(&wait_signals).unwrap_or_else(|_| "[]".to_string())
+        } else {
+            "[]".to_string()
+        };
+        let pol_str = if keep_wait {
+            Some(format_wait_policy(policy))
+        } else {
+            None
+        };
+        let eff_until = if keep_wait { until_ms } else { None };
+
+        tx.execute(
+            "UPDATE durable_tasks
+             SET status = ?1, restarts = ?2, wait_policy = ?3, wait_signals_json = ?4,
+                 wait_until_ms = ?5, last_wake_kind = ?6, updated_ms = ?7
+             WHERE task_id = ?8",
+            params![
+                format_durable_status(next_status),
+                next_restarts,
+                pol_str,
+                signals_json,
+                eff_until.and_then(|v| i64::try_from(v).ok()),
+                format_wake_kind(wake_kind),
+                i64::try_from(now_ms).unwrap_or(i64::MAX),
+                task_id,
+            ],
+        )?;
+        let rec = Self::load_durable_task_tx(&tx, task_id)?;
+        tx.commit()?;
+        Ok(rec)
+    }
+
+    /// Deliver an external typed signal to `(task_id, signal_name, signal_key)` (`T10`, `I1`, `I2`).
+    pub fn deliver_durable_signal(
+        &self,
+        task_id: &str,
+        signal_name: &str,
+        signal_key: &str,
+        payload: &serde_json::Value,
+        now_ms: u64,
+    ) -> Result<(SignalDeliveryOutcome, Option<DurableTaskRecord>), TeamLoomError> {
+        let signal_valid = validate_identifier("task_id", task_id).is_ok()
+            && validate_identifier("signal_name", signal_name).is_ok()
+            && validate_identifier("signal_key", signal_key).is_ok();
+        let payload_bytes = serde_json::to_vec(payload).unwrap_or_default();
+        let incoming_hash = nonzero_digest_u64(&payload_bytes);
+
+        if !signal_valid {
+            let (out, _, _, _) = step_deliver_signal(SignalDeliveryInput {
+                task_exists: false,
+                task_status: DurableStatus::Runnable,
+                slot_state: SignalSlotState::Absent,
+                existing_value_hash: None,
+                incoming_value_hash: incoming_hash,
+                signal_valid: false,
+                waiting_on_this_signal: false,
+                until_ms: None,
+                now_ms,
+                policy: WaitPolicy::Any,
+                available_after_insert: 0,
+                total_wait_signals: 0,
+            });
+            return Ok((out, None));
+        }
+
+        let conn = self.lock_conn()?;
+        let tx = conn.unchecked_transaction()?;
+
+        let task_opt = Self::load_durable_task_tx(&tx, task_id).ok();
+        let Some(task) = task_opt else {
+            let (out, _, _, _) = step_deliver_signal(SignalDeliveryInput {
+                task_exists: false,
+                task_status: DurableStatus::Runnable,
+                slot_state: SignalSlotState::Absent,
+                existing_value_hash: None,
+                incoming_value_hash: incoming_hash,
+                signal_valid: true,
+                waiting_on_this_signal: false,
+                until_ms: None,
+                now_ms,
+                policy: WaitPolicy::Any,
+                available_after_insert: 0,
+                total_wait_signals: 0,
+            });
+            return Ok((out, None));
+        };
+
+        let task_status = parse_durable_status(&task.status)?;
+        let slot_row: Option<(String, String)> = tx
+            .query_row(
+                "SELECT slot_state, value_hash_u64 FROM durable_signals
+                 WHERE task_id = ?1 AND signal_name = ?2 AND signal_key = ?3",
+                params![task_id, signal_name, signal_key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+
+        let (slot_state, existing_hash) = match slot_row {
+            None => (SignalSlotState::Absent, None),
+            Some((st, h)) => (parse_slot_state(&st), h.parse::<u64>().ok()),
+        };
+
+        let waiting_on_this = task
+            .wait_signals
+            .iter()
+            .any(|(n, k)| n == signal_name && k == signal_key);
+        let policy = match task.wait_policy.as_deref() {
+            Some("all") => WaitPolicy::All,
+            _ => WaitPolicy::Any,
+        };
+        let total_wait = u32::try_from(task.wait_signals.len()).unwrap_or(0);
+        let mut avail_after: u32 =
+            u32::from(waiting_on_this && slot_state == SignalSlotState::Absent);
+        for (wn, wk) in &task.wait_signals {
+            if wn == signal_name && wk == signal_key {
+                continue;
+            }
+            let st: Option<String> = tx
+                .query_row(
+                    "SELECT slot_state FROM durable_signals
+                     WHERE task_id = ?1 AND signal_name = ?2 AND signal_key = ?3",
+                    params![task_id, wn, wk],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if matches!(st.as_deref(), Some("available" | "consumed")) {
+                avail_after = avail_after.saturating_add(1);
+            }
+        }
+
+        let (outcome, next_task_status, next_slot_state, wake_kind) =
+            step_deliver_signal(SignalDeliveryInput {
+                task_exists: true,
+                task_status,
+                slot_state,
+                existing_value_hash: existing_hash,
+                incoming_value_hash: incoming_hash,
+                signal_valid: true,
+                waiting_on_this_signal: waiting_on_this,
+                until_ms: task.wait_until_ms,
+                now_ms,
+                policy,
+                available_after_insert: avail_after.min(total_wait.max(1)),
+                total_wait_signals: total_wait,
+            });
+
+        if outcome == SignalDeliveryOutcome::Delivered || wake_kind == WakeKind::DeadlineExpired {
+            tx.execute(
+                "INSERT INTO durable_signals (
+                    task_id, signal_name, signal_key, slot_state, payload_json, value_hash_u64, updated_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(task_id, signal_name, signal_key) DO UPDATE SET
+                    slot_state = excluded.slot_state,
+                    updated_ms = excluded.updated_ms",
+                params![
+                    task_id,
+                    signal_name,
+                    signal_key,
+                    format_slot_state(next_slot_state),
+                    serde_json::to_string(payload).unwrap_or_else(|_| "null".to_string()),
+                    incoming_hash.to_string(),
+                    i64::try_from(now_ms).unwrap_or(i64::MAX),
+                ],
+            )?;
+            if next_task_status == DurableStatus::Runnable && task_status == DurableStatus::Sleeping
+            {
+                if wake_kind == WakeKind::LiveSignal && policy == WaitPolicy::All {
+                    for (wn, wk) in &task.wait_signals {
+                        tx.execute(
+                            "UPDATE durable_signals SET slot_state = 'consumed', updated_ms = ?1
+                             WHERE task_id = ?2 AND signal_name = ?3 AND signal_key = ?4",
+                            params![i64::try_from(now_ms).unwrap_or(i64::MAX), task_id, wn, wk,],
+                        )?;
+                    }
+                }
+                tx.execute(
+                    "UPDATE durable_tasks
+                     SET status = 'runnable', wait_policy = NULL, wait_signals_json = '[]',
+                         wait_until_ms = NULL, last_wake_kind = ?1, updated_ms = ?2
+                     WHERE task_id = ?3",
+                    params![
+                        format_wake_kind(wake_kind),
+                        i64::try_from(now_ms).unwrap_or(i64::MAX),
+                        task_id,
+                    ],
+                )?;
+            }
+        }
+
+        let updated = Self::load_durable_task_tx(&tx, task_id)?;
+        tx.commit()?;
+        Ok((outcome, Some(updated)))
+    }
+
+    /// Record a crash/interruption restart against a durable task's `restart_limit` fault breaker.
+    pub fn record_durable_restart(
+        &self,
+        task_id: &str,
+        now_ms: u64,
+    ) -> Result<DurableTaskRecord, TeamLoomError> {
+        let conn = self.lock_conn()?;
+        let tx = conn.unchecked_transaction()?;
+        let task = Self::load_durable_task_tx(&tx, task_id)?;
+        let (next_status, next_restarts) = step_record_restart(task.restarts, task.restart_limit);
+        tx.execute(
+            "UPDATE durable_tasks SET status = ?1, restarts = ?2, updated_ms = ?3 WHERE task_id = ?4",
+            params![
+                format_durable_status(next_status),
+                next_restarts,
+                i64::try_from(now_ms).unwrap_or(i64::MAX),
+                task_id,
+            ],
+        )?;
+        let updated = Self::load_durable_task_tx(&tx, task_id)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Deterministic Code-Mode replay journal lookup (`lookup_replay_journal`).
+    pub fn lookup_journal_entry(
+        &self,
+        task_id: &str,
+        call_key: &str,
+        args_json: &serde_json::Value,
+    ) -> Result<(JournalLookup, Option<serde_json::Value>), TeamLoomError> {
+        validate_identifier("task_id", task_id)?;
+        validate_identifier("call_key", call_key)?;
+        let args_bytes = serde_json::to_vec(args_json).unwrap_or_default();
+        let args_hash = nonzero_digest_u64(&args_bytes);
+
+        let conn = self.lock_conn()?;
+        let row: Option<(String, String)> = conn
+            .query_row(
+                "SELECT args_hash_u64, result_json FROM durable_journal
+                 WHERE task_id = ?1 AND call_key = ?2",
+                params![task_id, call_key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let committed_hash = row.as_ref().and_then(|(h, _)| h.parse::<u64>().ok());
+        let decision = lookup_replay_journal(committed_hash, args_hash);
+        match decision {
+            JournalLookup::Miss => Ok((JournalLookup::Miss, None)),
+            JournalLookup::HitCached => {
+                let parsed = row
+                    .and_then(|(_, j)| serde_json::from_str(&j).ok())
+                    .unwrap_or(serde_json::Value::Null);
+                Ok((JournalLookup::HitCached, Some(parsed)))
+            }
+            JournalLookup::DivergenceConflict => Err(TeamLoomError::Conflict(format!(
+                "replay journal divergence on task '{task_id}' call '{call_key}'"
+            ))),
+        }
+    }
+
+    /// Commit a deterministic Code-Mode step result to `durable_journal`.
+    pub fn commit_journal_entry(
+        &self,
+        task_id: &str,
+        call_key: &str,
+        args_json: &serde_json::Value,
+        result_json: &serde_json::Value,
+        now_ms: u64,
+    ) -> Result<(), TeamLoomError> {
+        validate_identifier("task_id", task_id)?;
+        validate_identifier("call_key", call_key)?;
+        let args_hash = nonzero_digest_u64(&serde_json::to_vec(args_json).unwrap_or_default());
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO durable_journal (task_id, call_key, args_hash_u64, result_json, created_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                task_id,
+                call_key,
+                args_hash.to_string(),
+                serde_json::to_string(result_json).unwrap_or_else(|_| "null".to_string()),
+                i64::try_from(now_ms).unwrap_or(i64::MAX),
+            ],
+        )?;
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Compare-And-Set Scrum Kanban (`LAW-03`) & Unified Symphony Orchestrator
+    // -------------------------------------------------------------------------
+
+    /// Apply compare-and-set Kanban card updates on `scope` (`step_kanban_cas`).
+    pub fn apply_kanban_sprint(
+        &self,
+        scope: &str,
+        expected_version: Option<u64>,
+        cards: Vec<KanbanCard>,
+        actor: &str,
+        now_ms: u64,
+    ) -> Result<KanbanMutationResult, TeamLoomError> {
+        validate_identifier("scope", scope)?;
+        for c in &cards {
+            validate_identifier("card_id", &c.card_id)?;
+        }
+        let conn = self.lock_conn()?;
+        let tx = conn.unchecked_transaction()?;
+        let existing: Option<KanbanSprint> = tx
+            .query_row(
+                "SELECT sprint_json FROM kanban_sprints WHERE scope = ?1",
+                params![scope],
+                |r| {
+                    let j: String = r.get(0)?;
+                    Ok(serde_json::from_str(&j).ok())
+                },
+            )
+            .optional()?
+            .flatten();
+
+        let result =
+            apply_kanban_mutation(existing.as_ref(), scope, expected_version, cards, now_ms)
+                .map_err(TeamLoomError::KanbanViolation)?;
+
+        tx.execute(
+            "INSERT INTO kanban_sprints (scope, version, sprint_json, updated_ms)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(scope) DO UPDATE SET
+                version = excluded.version,
+                sprint_json = excluded.sprint_json,
+                updated_ms = excluded.updated_ms",
+            params![
+                scope,
+                i64::try_from(result.sprint.version).unwrap_or(i64::MAX),
+                serde_json::to_string(&result.sprint).unwrap_or_else(|_| "{}".to_string()),
+                i64::try_from(now_ms).unwrap_or(i64::MAX),
+            ],
+        )?;
+        Self::append_audit_tx(
+            &tx,
+            "kanban",
+            actor,
+            scope,
+            serde_json::json!({
+                "version": result.summary.version,
+                "done_cards": result.summary.done_cards,
+                "live_non_canceled": result.summary.live_non_canceled,
+            }),
+            now_ms,
+        )?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    /// List all Scrum Kanban sprints.
+    pub fn list_kanban_sprints(&self) -> Result<Vec<KanbanSprint>, TeamLoomError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare("SELECT sprint_json FROM kanban_sprints ORDER BY scope ASC")?;
+        let rows = stmt.query_map([], |r| {
+            let j: String = r.get(0)?;
+            Ok(serde_json::from_str::<KanbanSprint>(&j).ok())
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            if let Some(s) = r? {
+                out.push(s);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Configure or update a Symphony execution pool.
+    pub fn upsert_symphony_pool(&self, pool: &SymphonyPoolSpec) -> Result<(), TeamLoomError> {
+        validate_identifier("pool_id", &pool.pool_id)?;
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO symphony_pools (pool_num, pool_id, is_review_pool, budget_cap_ms, used_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(pool_num) DO UPDATE SET
+                pool_id = excluded.pool_id,
+                is_review_pool = excluded.is_review_pool,
+                budget_cap_ms = excluded.budget_cap_ms,
+                used_ms = excluded.used_ms",
+            params![
+                pool.pool_num,
+                pool.pool_id,
+                i32::from(pool.is_review_pool),
+                i64::try_from(pool.budget_cap_ms).unwrap_or(i64::MAX),
+                i64::try_from(pool.used_ms).unwrap_or(i64::MAX),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Upsert a Symphony work item.
+    pub fn upsert_symphony_issue(
+        &self,
+        item: &SymphonyWorkItem,
+        now_ms: u64,
+    ) -> Result<(), TeamLoomError> {
+        validate_identifier("issue_id", &item.issue_id)?;
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO symphony_issues (issue_id, item_json, updated_ms)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(issue_id) DO UPDATE SET
+                item_json = excluded.item_json,
+                updated_ms = excluded.updated_ms",
+            params![
+                item.issue_id,
+                serde_json::to_string(item).unwrap_or_else(|_| "{}".to_string()),
+                i64::try_from(now_ms).unwrap_or(i64::MAX),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Claim an eligible Symphony issue into `Active` with a fenced lease (`check_dispatch_eligibility`).
+    pub fn claim_symphony_issue(
+        &self,
+        issue_id: &str,
+        holder_team: &str,
+        ceilings: CapacityCeilings,
+        lease_ms: u64,
+        now_ms: u64,
+    ) -> Result<(SymphonyWorkItem, SymphonyPhase), TeamLoomError> {
+        validate_identifier("issue_id", issue_id)?;
+        validate_identifier("holder_team", holder_team)?;
+        let conn = self.lock_conn()?;
+        let tx = conn.unchecked_transaction()?;
+
+        let mode_str: String =
+            tx.query_row("SELECT project_mode FROM meta WHERE id = 1", [], |r| {
+                r.get(0)
+            })?;
+        let mode = if mode_str.eq_ignore_ascii_case("frozen") {
+            ProjectMode::Frozen
+        } else {
+            ProjectMode::ActiveBuild
+        };
+
+        let holder_snap = Self::load_seat_snapshot_tx(&tx, holder_team)?;
+        let mut item = Self::load_symphony_issue_tx(&tx, issue_id)?;
+        let linked_circuit = match item.linked_pr {
+            Some(pr) => Self::load_circuit_full_tx(&tx, pr).ok().map(|c| c.formal),
+            None => None,
+        };
+        let eff_phase = compute_effective_phase(&item, linked_circuit);
+        let target_pool_num = teamloom_formal::symphony::pool_for_phase(
+            item.builder_pool,
+            item.review_pool,
+            eff_phase,
+        );
+
+        let (pool_used_ms, pool_cap_ms) = tx
+            .query_row(
+                "SELECT used_ms, budget_cap_ms FROM symphony_pools WHERE pool_num = ?1",
+                params![target_pool_num],
+                |r| {
+                    let u: i64 = r.get(0)?;
+                    let c: i64 = r.get(1)?;
+                    Ok((
+                        u64::try_from(u).unwrap_or(0),
+                        u64::try_from(c).unwrap_or(86_400_000),
+                    ))
+                },
+            )
+            .optional()?
+            .unwrap_or((0, 86_400_000));
+
+        let all_items = Self::load_all_symphony_issues_tx(&tx)?;
+        let mut pool_active = 0u32;
+        let mut total_active = 0u32;
+        let mut open_trees = 0u32;
+        let mut final_wip = 0u32;
+        let mut merge_active = 0u32;
+        let mut lab_active = 0u32;
+        let mut accepted_ids = BTreeMap::new();
+        for other in &all_items {
+            if other.accepted {
+                accepted_ids.insert(other.issue_id.clone(), true);
+            }
+            if other.stage == SymphonyStage::Active {
+                let oc = other
+                    .linked_pr
+                    .and_then(|pr| Self::load_circuit_full_tx(&tx, pr).ok().map(|x| x.formal));
+                let op = compute_effective_phase(other, oc);
+                let op_pool = teamloom_formal::symphony::pool_for_phase(
+                    other.builder_pool,
+                    other.review_pool,
+                    op,
+                );
+                total_active = total_active.saturating_add(1);
+                open_trees = open_trees.saturating_add(1);
+                if op_pool == target_pool_num {
+                    pool_active = pool_active.saturating_add(1);
+                }
+                if !matches!(op, SymphonyPhase::Prepare | SymphonyPhase::Join) {
+                    final_wip = final_wip.saturating_add(1);
+                }
+                if op == SymphonyPhase::Merge {
+                    merge_active = merge_active.saturating_add(1);
+                }
+                if op == SymphonyPhase::Lab {
+                    lab_active = lab_active.saturating_add(1);
+                }
+            }
+        }
+        let unresolved_deps = u32::try_from(
+            item.dependencies
+                .iter()
+                .filter(|d| !accepted_ids.contains_key(*d))
+                .count(),
+        )
+        .unwrap_or(u32::MAX);
+
+        let occ = OccupancySnapshot {
+            pool_active,
+            total_active,
+            open_trees,
+            final_check_wip: final_wip,
+            merge_active,
+            lab_active,
+            pool_used_ms,
+            pool_cap_ms,
+            unresolved_dependencies: unresolved_deps,
+        };
+
+        let _assigned_pool = evaluate_dispatch(mode, &item, linked_circuit, ceilings, occ)
+            .map_err(TeamLoomError::SymphonyViolation)?;
+
+        item.stage = SymphonyStage::Active;
+        item.version = item.version.saturating_add(1);
+        item.holder_team = Some(holder_team.to_string());
+        if matches!(eff_phase, SymphonyPhase::Prepare | SymphonyPhase::Join) {
+            item.builder_actor_num = Some(holder_snap.team_id);
+        }
+        item.lease_expires_ms = Some(now_ms.saturating_add(lease_ms.max(1)));
+
+        tx.execute(
+            "UPDATE symphony_issues SET item_json = ?1, updated_ms = ?2 WHERE issue_id = ?3",
+            params![
+                serde_json::to_string(&item).unwrap_or_else(|_| "{}".to_string()),
+                i64::try_from(now_ms).unwrap_or(i64::MAX),
+                issue_id,
+            ],
+        )?;
+        Self::append_audit_tx(
+            &tx,
+            "symphony",
+            holder_team,
+            issue_id,
+            serde_json::json!({
+                "action": "claim_symphony_issue",
+                "effective_phase": format_symphony_phase(eff_phase),
+                "version": item.version,
+            }),
+            now_ms,
+        )?;
+        tx.commit()?;
+        Ok((item, eff_phase))
+    }
+
+    /// Advance an `Active` Symphony work item to its next stored phase (`next_symphony_phase`).
+    pub fn complete_symphony_phase(
+        &self,
+        issue_id: &str,
+        expected_version: u64,
+        elapsed_ms: u64,
+        now_ms: u64,
+    ) -> Result<SymphonyWorkItem, TeamLoomError> {
+        let conn = self.lock_conn()?;
+        let tx = conn.unchecked_transaction()?;
+        let mut item = Self::load_symphony_issue_tx(&tx, issue_id)?;
+        if item.version != expected_version {
+            return Err(TeamLoomError::SymphonyViolation(
+                teamloom_formal::symphony::SymphonyError::StaleIssueVersion,
+            ));
+        }
+        if item.stage != SymphonyStage::Active {
+            return Err(TeamLoomError::SymphonyViolation(
+                teamloom_formal::symphony::SymphonyError::InvalidTransition,
+            ));
+        }
+        let linked_circuit = item
+            .linked_pr
+            .and_then(|pr| Self::load_circuit_full_tx(&tx, pr).ok().map(|c| c.formal));
+        let eff_phase = compute_effective_phase(&item, linked_circuit);
+        let pool_num = teamloom_formal::symphony::pool_for_phase(
+            item.builder_pool,
+            item.review_pool,
+            eff_phase,
+        );
+        tx.execute(
+            "UPDATE symphony_pools SET used_ms = used_ms + ?1 WHERE pool_num = ?2",
+            params![i64::try_from(elapsed_ms).unwrap_or(0), pool_num],
+        )?;
+
+        if let Some(next_p) = next_symphony_phase(item.is_pr_kind, eff_phase) {
+            item.stored_phase = next_p;
+            item.stage = SymphonyStage::Backlog;
+            item.holder_team = None;
+            item.lease_expires_ms = None;
+            item.version = item.version.saturating_add(1);
+        }
+        tx.execute(
+            "UPDATE symphony_issues SET item_json = ?1, updated_ms = ?2 WHERE issue_id = ?3",
+            params![
+                serde_json::to_string(&item).unwrap_or_else(|_| "{}".to_string()),
+                i64::try_from(now_ms).unwrap_or(i64::MAX),
+                issue_id,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(item)
+    }
+
+    /// Fence expired Symphony leases into `Uncertain` (`check_lease_timeout`), preventing duplicate
+    /// offers until `recover_symphony_issue` verifies worker termination!
+    pub fn sweep_symphony_timeouts(&self, now_ms: u64) -> Result<Vec<String>, TeamLoomError> {
+        let conn = self.lock_conn()?;
+        let tx = conn.unchecked_transaction()?;
+        let items = Self::load_all_symphony_issues_tx(&tx)?;
+        let mut fenced = Vec::new();
+        for mut item in items {
+            let linked = item
+                .linked_pr
+                .and_then(|pr| Self::load_circuit_full_tx(&tx, pr).ok().map(|c| c.formal));
+            let (next_formal, timed_out) = check_lease_timeout(item.to_formal(linked), now_ms)
+                .map_err(TeamLoomError::SymphonyViolation)?;
+            if timed_out {
+                item.stage = next_formal.stage;
+                item.version = next_formal.version;
+                tx.execute(
+                    "UPDATE symphony_issues SET item_json = ?1, updated_ms = ?2 WHERE issue_id = ?3",
+                    params![
+                        serde_json::to_string(&item).unwrap_or_else(|_| "{}".to_string()),
+                        i64::try_from(now_ms).unwrap_or(i64::MAX),
+                        item.issue_id,
+                    ],
+                )?;
+                fenced.push(item.issue_id);
+            }
+        }
+        tx.commit()?;
+        Ok(fenced)
+    }
+
+    /// Recover an `Uncertain` Symphony work item back to `Backlog` after verifying termination (`step_recover_uncertain`).
+    pub fn recover_symphony_issue(
+        &self,
+        issue_id: &str,
+        expected_version: u64,
+        termination_verified: bool,
+        now_ms: u64,
+    ) -> Result<SymphonyWorkItem, TeamLoomError> {
+        let conn = self.lock_conn()?;
+        let tx = conn.unchecked_transaction()?;
+        let mut item = Self::load_symphony_issue_tx(&tx, issue_id)?;
+        let linked = item
+            .linked_pr
+            .and_then(|pr| Self::load_circuit_full_tx(&tx, pr).ok().map(|c| c.formal));
+        let recovered = step_recover_uncertain(
+            item.to_formal(linked),
+            expected_version,
+            termination_verified,
+        )
+        .map_err(TeamLoomError::SymphonyViolation)?;
+        item.stage = recovered.stage;
+        item.version = recovered.version;
+        item.lease_expires_ms = None;
+        item.holder_team = None;
+        tx.execute(
+            "UPDATE symphony_issues SET item_json = ?1, updated_ms = ?2 WHERE issue_id = ?3",
+            params![
+                serde_json::to_string(&item).unwrap_or_else(|_| "{}".to_string()),
+                i64::try_from(now_ms).unwrap_or(i64::MAX),
+                issue_id,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(item)
+    }
+
+    /// Accept an `Active` Symphony work item in phase `Accept` (`step_accept_issue`), verifying
+    /// `builder_actor != reviewer_actor` and crediting story points.
+    pub fn accept_symphony_issue(
+        &self,
+        issue_id: &str,
+        expected_version: u64,
+        reviewer_team: &str,
+        now_ms: u64,
+    ) -> Result<(SymphonyWorkItem, u32), TeamLoomError> {
+        let conn = self.lock_conn()?;
+        let tx = conn.unchecked_transaction()?;
+        let reviewer_snap = Self::load_seat_snapshot_tx(&tx, reviewer_team)?;
+        let mut item = Self::load_symphony_issue_tx(&tx, issue_id)?;
+        let linked = item
+            .linked_pr
+            .and_then(|pr| Self::load_circuit_full_tx(&tx, pr).ok().map(|c| c.formal));
+        let cur_pts: u32 =
+            tx.query_row("SELECT project_points FROM meta WHERE id = 1", [], |r| {
+                r.get(0)
+            })?;
+        let builder_num = item.builder_actor_num.unwrap_or(0);
+        let (accepted_formal, next_pts) = step_accept_issue(
+            item.to_formal(linked),
+            expected_version,
+            builder_num,
+            reviewer_snap.team_id,
+            cur_pts,
+        )
+        .map_err(TeamLoomError::SymphonyViolation)?;
+
+        item.stage = accepted_formal.stage;
+        item.accepted = accepted_formal.accepted;
+        item.lease_expires_ms = None;
+        item.version = accepted_formal.version;
+
+        tx.execute(
+            "UPDATE meta SET project_points = ?1 WHERE id = 1",
+            params![next_pts],
+        )?;
+        tx.execute(
+            "UPDATE symphony_issues SET item_json = ?1, updated_ms = ?2 WHERE issue_id = ?3",
+            params![
+                serde_json::to_string(&item).unwrap_or_else(|_| "{}".to_string()),
+                i64::try_from(now_ms).unwrap_or(i64::MAX),
+                issue_id,
+            ],
+        )?;
+        tx.commit()?;
+        Ok((item, next_pts))
+    }
+
+    /// Invalidate a previously accepted Symphony issue (`step_invalidate_acceptance`) and deduct points.
+    pub fn invalidate_symphony_issue(
+        &self,
+        issue_id: &str,
+        expected_version: u64,
+        now_ms: u64,
+    ) -> Result<(SymphonyWorkItem, u32), TeamLoomError> {
+        let conn = self.lock_conn()?;
+        let tx = conn.unchecked_transaction()?;
+        let mut item = Self::load_symphony_issue_tx(&tx, issue_id)?;
+        let linked = item
+            .linked_pr
+            .and_then(|pr| Self::load_circuit_full_tx(&tx, pr).ok().map(|c| c.formal));
+        let cur_pts: u32 =
+            tx.query_row("SELECT project_points FROM meta WHERE id = 1", [], |r| {
+                r.get(0)
+            })?;
+        let (inv_formal, next_pts) =
+            step_invalidate_acceptance(item.to_formal(linked), expected_version, cur_pts)
+                .map_err(TeamLoomError::SymphonyViolation)?;
+
+        item.stage = inv_formal.stage;
+        item.accepted = inv_formal.accepted;
+        item.version = inv_formal.version;
+
+        tx.execute(
+            "UPDATE meta SET project_points = ?1 WHERE id = 1",
+            params![next_pts],
+        )?;
+        tx.execute(
+            "UPDATE symphony_issues SET item_json = ?1, updated_ms = ?2 WHERE issue_id = ?3",
+            params![
+                serde_json::to_string(&item).unwrap_or_else(|_| "{}".to_string()),
+                i64::try_from(now_ms).unwrap_or(i64::MAX),
+                issue_id,
+            ],
+        )?;
+        tx.commit()?;
+        Ok((item, next_pts))
+    }
+
+    // -------------------------------------------------------------------------
+    // Browser 12-Hex One-Time Pairing, Audit Event Cursor (`N9`), & Snapshot
+    // -------------------------------------------------------------------------
+
+    /// Issue a 12-character lowercase hexadecimal one-time pairing code for `/board`.
+    pub fn create_board_pairing_code(&self, now_ms: u64) -> Result<String, TeamLoomError> {
+        let raw = sha256_hex(Uuid::new_v4().as_bytes());
+        let code = raw[..12].to_string();
+        let expires_ms = now_ms.saturating_add(600_000);
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO browser_pairings (code_12hex, approved, session_token_sha256, expires_ms)
+             VALUES (?1, 0, NULL, ?2)",
+            params![code, i64::try_from(expires_ms).unwrap_or(i64::MAX)],
+        )?;
+        Ok(code)
+    }
+
+    /// Operator CLI approval of a pending 12-hex `/board` pairing code, minting a read-only session token.
+    pub fn approve_board_pairing_code(
+        &self,
+        code_12hex: &str,
+        now_ms: u64,
+    ) -> Result<String, TeamLoomError> {
+        if code_12hex.len() != 12
+            || !code_12hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(TeamLoomError::InvalidInput(
+                "pairing code must be 12 lowercase hex characters".to_string(),
+            ));
+        }
+        let conn = self.lock_conn()?;
+        let tx = conn.unchecked_transaction()?;
+        let row: Option<(i32, i64)> = tx
+            .query_row(
+                "SELECT approved, expires_ms FROM browser_pairings WHERE code_12hex = ?1",
+                params![code_12hex],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((approved, exp_i)) = row else {
+            return Err(TeamLoomError::NotFound(
+                "pairing code not found".to_string(),
+            ));
+        };
+        let exp = u64::try_from(exp_i).unwrap_or(0);
+        if approved != 0 || now_ms >= exp {
+            return Err(TeamLoomError::Conflict(
+                "pairing code expired or already consumed".to_string(),
+            ));
+        }
+        let session_token = format!("tlb_{}", Uuid::new_v4().simple());
+        let session_hash = sha256_hex(session_token.as_bytes());
+        let session_exp = now_ms.saturating_add(86_400_000);
+        tx.execute(
+            "UPDATE browser_pairings
+             SET approved = 1, session_token_sha256 = ?1, expires_ms = ?2
+             WHERE code_12hex = ?3",
+            params![
+                session_hash,
+                i64::try_from(session_exp).unwrap_or(i64::MAX),
+                code_12hex,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(session_token)
+    }
+
+    /// Validate a read-only browser `/board` session token.
+    pub fn verify_board_session(
+        &self,
+        raw_session_token: &str,
+        now_ms: u64,
+    ) -> Result<bool, TeamLoomError> {
+        if raw_session_token.is_empty() {
+            return Ok(false);
+        }
+        let digest = sha256_hex(raw_session_token.as_bytes());
+        let conn = self.lock_conn()?;
+        let exp_opt: Option<i64> = conn
+            .query_row(
+                "SELECT expires_ms FROM browser_pairings
+                 WHERE approved = 1 AND session_token_sha256 = ?1",
+                params![digest],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(exp_opt
+            .and_then(|v| u64::try_from(v).ok())
+            .is_some_and(|exp| now_ms < exp))
+    }
+
+    /// Query incremental append-only `audit_events` strictly after `since_seq` (`N9`).
+    pub fn list_audit_events(
+        &self,
+        since_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<AuditEvent>, TeamLoomError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT event_seq, category, actor, subject, detail_json, created_ms
+             FROM audit_events WHERE event_seq > ?1 ORDER BY event_seq ASC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                i64::try_from(since_seq).unwrap_or(0),
+                i64::try_from(limit.clamp(1, 1000)).unwrap_or(100),
+            ],
+            |r| {
+                let seq_i: i64 = r.get(0)?;
+                let det_s: String = r.get(4)?;
+                let ts_i: i64 = r.get(5)?;
+                Ok(AuditEvent {
+                    event_seq: u64::try_from(seq_i).unwrap_or(0),
+                    category: r.get(1)?,
+                    actor: r.get(2)?,
+                    subject: r.get(3)?,
+                    detail: serde_json::from_str(&det_s).unwrap_or(serde_json::Value::Null),
+                    created_ms: u64::try_from(ts_i).unwrap_or(0),
+                })
+            },
+        )?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Collect a complete read-only `SystemStatusSnapshot` for CLI telemetry, Tern cockpit, and `/board`.
+    pub fn status_snapshot(&self, now_ms: u64) -> Result<SystemStatusSnapshot, TeamLoomError> {
+        let teams = self.list_seats(now_ms)?;
+        let pr_circuits = self.list_pr_circuits()?;
+        let kanban_sprints = self.list_kanban_sprints()?;
+        let conn = self.lock_conn()?;
+        let (leader_epoch, project_points, project_mode): (u64, u32, String) = conn.query_row(
+            "SELECT leader_epoch, project_points, project_mode FROM meta WHERE id = 1",
+            [],
+            |r| {
+                let ep: i64 = r.get(0)?;
+                Ok((u64::try_from(ep).unwrap_or(1), r.get(1)?, r.get(2)?))
+            },
+        )?;
+        let raw_issues = Self::load_all_symphony_issues_tx(&conn)?;
+        let mut symphony_issues = Vec::with_capacity(raw_issues.len());
+        for item in raw_issues {
+            let linked = item
+                .linked_pr
+                .and_then(|pr| Self::load_circuit_full_tx(&conn, pr).ok().map(|c| c.formal));
+            let eff = compute_effective_phase(&item, linked);
+            symphony_issues.push((item, format_symphony_phase(eff).to_string()));
+        }
+        let total_a2a: i64 =
+            conn.query_row("SELECT COUNT(*) FROM a2a_messages", [], |r| r.get(0))?;
+        let unread_a2a: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM a2a_messages WHERE durably_settled = 0 AND expires_ms > ?1",
+            params![i64::try_from(now_ms).unwrap_or(0)],
+            |r| r.get(0),
+        )?;
+        Ok(SystemStatusSnapshot {
+            leader_epoch,
+            project_mode,
+            project_points,
+            teams,
+            pr_circuits,
+            kanban_sprints,
+            symphony_issues,
+            total_a2a_messages: u64::try_from(total_a2a).unwrap_or(0),
+            unread_a2a_messages: u64::try_from(unread_a2a).unwrap_or(0),
+        })
+    }
+
+    // -------------------------------------------------------------------------
+    // Internal transactional loaders
+    // -------------------------------------------------------------------------
+
+    fn active_role_holder_tx(
+        conn: &Connection,
+        role_str: &str,
+        now_ms: u64,
+    ) -> Result<Option<u32>, TeamLoomError> {
+        let mut stmt = conn.prepare(
+            "SELECT team_num, state, quota_until_ms, quota_parse_failed
+             FROM teams WHERE role = ?1 ORDER BY epoch DESC, team_num ASC",
+        )?;
+        let rows = stmt.query_map(params![role_str], |r| {
+            let n: u32 = r.get(0)?;
+            let st: String = r.get(1)?;
+            let q: Option<i64> = r.get(2)?;
+            let qf: i32 = r.get(3)?;
+            Ok((n, st, q, qf))
+        })?;
+        for r in rows {
+            let (num, st_raw, q_i, qf) = r?;
+            let st = parse_seat_state(&st_raw).unwrap_or(SeatState::Idle);
+            let eff =
+                effective_seat_state(st, q_i.and_then(|v| u64::try_from(v).ok()), qf != 0, now_ms);
+            if !matches!(eff, SeatState::Paused | SeatState::Retired) {
+                return Ok(Some(num));
+            }
+        }
+        Ok(None)
+    }
+
+    fn is_active_role_holder_tx(
+        conn: &Connection,
+        team_num: u32,
+        role: ActorRole,
+        now_ms: u64,
+    ) -> Result<bool, TeamLoomError> {
+        if !matches!(role, ActorRole::PmHeader | ActorRole::PmPair) {
+            return Ok(false);
+        }
+        Ok(Self::active_role_holder_tx(conn, format_actor_role(role), now_ms)? == Some(team_num))
+    }
+
+    fn resolve_actor_tx(
+        conn: &Connection,
+        caller_team: Option<&str>,
+        caller_is_operator: bool,
+    ) -> Result<(u32, ActorRole), TeamLoomError> {
+        if caller_is_operator {
+            return Ok((0, ActorRole::Operator));
+        }
+        let Some(name) = caller_team else {
+            return Err(TeamLoomError::Unauthorized(
+                "missing caller team identity".to_string(),
+            ));
+        };
+        let snap = Self::load_seat_snapshot_tx(conn, name)?;
+        Ok((snap.team_id, snap.role))
+    }
+
+    fn load_seat_tx(
+        conn: &Connection,
+        team_name: &str,
+        now_ms: u64,
+    ) -> Result<SeatRecord, TeamLoomError> {
+        conn.query_row(
+            "SELECT team_num, team_name, role, host, client, session_id, pane_id, worktree,
+                    state, quota_until_ms, quota_parse_failed, epoch, updated_ms
+             FROM teams WHERE team_name = ?1",
+            params![team_name],
+            |r| {
+                let raw_state: String = r.get(8)?;
+                let q_ms: Option<i64> = r.get(9)?;
+                let q_fail: i32 = r.get(10)?;
+                let epoch_i: i64 = r.get(11)?;
+                let upd_i: i64 = r.get(12)?;
+                let parsed_state = parse_seat_state(&raw_state).unwrap_or(SeatState::Idle);
+                let q_u64 = q_ms.and_then(|v| u64::try_from(v).ok());
+                let eff = effective_seat_state(parsed_state, q_u64, q_fail != 0, now_ms);
+                Ok(SeatRecord {
+                    team_num: r.get(0)?,
+                    team_name: r.get(1)?,
+                    role: r.get(2)?,
+                    host: r.get(3)?,
+                    client: r.get(4)?,
+                    session_id: r.get(5)?,
+                    pane_id: r.get(6)?,
+                    worktree: r.get(7)?,
+                    state: format_seat_state(eff).to_string(),
+                    quota_until_ms: q_u64,
+                    epoch: u64::try_from(epoch_i).unwrap_or(1),
+                    updated_ms: u64::try_from(upd_i).unwrap_or(0),
+                })
+            },
+        )
+        .optional()?
+        .ok_or_else(|| TeamLoomError::NotFound(format!("seat '{team_name}' not found")))
+    }
+
+    fn load_seat_snapshot_tx(
+        conn: &Connection,
+        team_name: &str,
+    ) -> Result<SeatSnapshot, TeamLoomError> {
+        let row: Option<(u32, String, String, Option<i64>, i32, i64)> = conn
+            .query_row(
+                "SELECT team_num, role, state, quota_until_ms, quota_parse_failed, epoch
+                 FROM teams WHERE team_name = ?1",
+                params![team_name],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((num, role_s, st_s, q_i, qf, ep_i)) = row else {
+            return Err(TeamLoomError::NotFound(format!(
+                "registered seat '{team_name}' not found"
+            )));
+        };
+        Ok(SeatSnapshot {
+            team_id: num,
+            role: parse_actor_role(&role_s)?,
+            state: parse_seat_state(&st_s)?,
+            quota_until_ms: q_i.and_then(|v| u64::try_from(v).ok()),
+            quota_parse_failed: qf != 0,
+            epoch: u64::try_from(ep_i).unwrap_or(1),
+        })
+    }
+
+    fn resolve_envelope_target_tx(
+        conn: &Connection,
+        msg: &A2aMessageRecord,
+    ) -> Result<EnvelopeTarget, TeamLoomError> {
+        if msg.target_kind == "role" {
+            Ok(EnvelopeTarget::RoleSeat(parse_actor_role(
+                &msg.target_value,
+            )?))
+        } else {
+            let snap = Self::load_seat_snapshot_tx(conn, &msg.target_value)?;
+            Ok(EnvelopeTarget::DirectTeam(snap.team_id))
+        }
+    }
+
+    fn load_a2a_by_id_tx(
+        conn: &Connection,
+        msg_id: &str,
+    ) -> Result<A2aMessageRecord, TeamLoomError> {
+        conn.query_row(
+            "SELECT seq, msg_id, thread_id, in_reply_to, from_team, target_kind, target_value,
+                    kind, idempotency_key, subject, body_en, attachments_json, envelope_sha256,
+                    status, durably_settled, lease_until_ms, expires_ms, wake_pending,
+                    replied_msg_id, created_ms
+             FROM a2a_messages WHERE msg_id = ?1",
+            params![msg_id],
+            |r| {
+                let seq_i: i64 = r.get(0)?;
+                let att_s: String = r.get(11)?;
+                let settled_i: i32 = r.get(14)?;
+                let lease_i: Option<i64> = r.get(15)?;
+                let exp_i: i64 = r.get(16)?;
+                let wake_i: i32 = r.get(17)?;
+                let created_i: i64 = r.get(19)?;
+                Ok(A2aMessageRecord {
+                    seq: u64::try_from(seq_i).unwrap_or(0),
+                    msg_id: r.get(1)?,
+                    thread_id: r.get(2)?,
+                    in_reply_to: r.get(3)?,
+                    from_team: r.get(4)?,
+                    target_kind: r.get(5)?,
+                    target_value: r.get(6)?,
+                    kind: r.get(7)?,
+                    idempotency_key: r.get(8)?,
+                    subject: r.get(9)?,
+                    body_en: r.get(10)?,
+                    attachments: serde_json::from_str(&att_s).unwrap_or_default(),
+                    envelope_sha256: r.get(12)?,
+                    status: r.get(13)?,
+                    durably_settled: settled_i != 0,
+                    lease_until_ms: lease_i.and_then(|v| u64::try_from(v).ok()),
+                    expires_ms: u64::try_from(exp_i).unwrap_or(0),
+                    wake_pending: wake_i != 0,
+                    replied_msg_id: r.get(18)?,
+                    created_ms: u64::try_from(created_i).unwrap_or(0),
+                })
+            },
+        )
+        .optional()?
+        .ok_or_else(|| TeamLoomError::NotFound(format!("A2A message '{msg_id}' not found")))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn save_circuit_tx(
+        conn: &Connection,
+        pr_number: u32,
+        owner_team: &str,
+        head_sha: &str,
+        base_sha: &str,
+        patch_hash: &str,
+        verifier_team_name: Option<&str>,
+        delivery_team_name: Option<&str>,
+        residual_patch_hash: Option<&str>,
+        merge_commit_sha: Option<&str>,
+        st: CircuitState,
+        now_ms: u64,
+    ) -> Result<(), TeamLoomError> {
+        conn.execute(
+            "INSERT INTO pr_circuits (
+                pr_number, owner_team_num, owner_team, head_sha, base_sha, patch_hash,
+                head_id, base_id, patch_id, objection_count, round_has_objection,
+                max_objections, judge_grants_used, max_judge_grants, status, ci_state,
+                verifier_team_num, verifier_team, verifier_verdict,
+                delivery_team_num, delivery_team, delivery_verdict,
+                override_objection_granted, residual_accepted_patch_id,
+                residual_accepted_patch_hash, merge_commit_sha, merge_commit_id,
+                merge_conformity, updated_ms
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6,
+                ?7, ?8, ?9, ?10, ?11,
+                ?12, ?13, ?14, ?15, ?16,
+                ?17, ?18, ?19,
+                ?20, ?21, ?22,
+                ?23, ?24,
+                ?25, ?26, ?27,
+                ?28, ?29
+             )
+             ON CONFLICT(pr_number) DO UPDATE SET
+                head_sha = excluded.head_sha,
+                base_sha = excluded.base_sha,
+                patch_hash = excluded.patch_hash,
+                head_id = excluded.head_id,
+                base_id = excluded.base_id,
+                patch_id = excluded.patch_id,
+                objection_count = excluded.objection_count,
+                round_has_objection = excluded.round_has_objection,
+                max_objections = excluded.max_objections,
+                judge_grants_used = excluded.judge_grants_used,
+                max_judge_grants = excluded.max_judge_grants,
+                status = excluded.status,
+                ci_state = excluded.ci_state,
+                verifier_team_num = excluded.verifier_team_num,
+                verifier_team = excluded.verifier_team,
+                verifier_verdict = excluded.verifier_verdict,
+                delivery_team_num = excluded.delivery_team_num,
+                delivery_team = excluded.delivery_team,
+                delivery_verdict = excluded.delivery_verdict,
+                override_objection_granted = excluded.override_objection_granted,
+                residual_accepted_patch_id = excluded.residual_accepted_patch_id,
+                residual_accepted_patch_hash = excluded.residual_accepted_patch_hash,
+                merge_commit_sha = excluded.merge_commit_sha,
+                merge_commit_id = excluded.merge_commit_id,
+                merge_conformity = excluded.merge_conformity,
+                updated_ms = excluded.updated_ms",
+            params![
+                pr_number,
+                st.owner_team,
+                owner_team,
+                head_sha,
+                base_sha,
+                patch_hash,
+                st.head_id.to_string(),
+                st.base_id.to_string(),
+                st.patch_id.to_string(),
+                st.objection_count,
+                i32::from(st.round_has_objection),
+                st.max_objections,
+                st.judge_grants_used,
+                st.max_judge_grants,
+                format_circuit_status(st.status),
+                format_ci_state(st.ci_state),
+                st.verifier_team,
+                verifier_team_name,
+                format_gate_verdict(st.verifier_verdict),
+                st.delivery_team,
+                delivery_team_name,
+                format_gate_verdict(st.delivery_verdict),
+                st.override_objection_granted,
+                st.residual_accepted_patch_id.map(|v| v.to_string()),
+                residual_patch_hash,
+                merge_commit_sha,
+                st.merge_commit_id.map(|v| v.to_string()),
+                st.merge_conformity.map(format_merge_conformity),
+                i64::try_from(now_ms).unwrap_or(i64::MAX),
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn load_circuit_record_tx(
+        conn: &Connection,
+        pr_number: u32,
+    ) -> Result<PrCircuitRecord, TeamLoomError> {
+        Ok(Self::load_circuit_full_tx(conn, pr_number)?.record)
+    }
+
+    fn load_circuit_full_tx(
+        conn: &Connection,
+        pr_number: u32,
+    ) -> Result<LoadedCircuit, TeamLoomError> {
+        conn.query_row(
+            "SELECT owner_team_num, owner_team, head_sha, base_sha, patch_hash,
+                    head_id, base_id, patch_id, objection_count, round_has_objection,
+                    max_objections, judge_grants_used, max_judge_grants, status, ci_state,
+                    verifier_team_num, verifier_team, verifier_verdict,
+                    delivery_team_num, delivery_team, delivery_verdict,
+                    override_objection_granted, residual_accepted_patch_id,
+                    residual_accepted_patch_hash, merge_commit_sha, merge_commit_id,
+                    merge_conformity, updated_ms
+             FROM pr_circuits WHERE pr_number = ?1",
+            params![pr_number],
+            |r| {
+                let head_id_s: String = r.get(5)?;
+                let base_id_s: String = r.get(6)?;
+                let patch_id_s: String = r.get(7)?;
+                let round_obj_i: i32 = r.get(9)?;
+                let status_s: String = r.get(13)?;
+                let ci_s: String = r.get(14)?;
+                let ver_v_s: String = r.get(17)?;
+                let del_v_s: String = r.get(20)?;
+                let res_id_s: Option<String> = r.get(22)?;
+                let m_id_s: Option<String> = r.get(25)?;
+                let m_conf_s: Option<String> = r.get(26)?;
+                let upd_i: i64 = r.get(27)?;
+
+                let formal = CircuitState {
+                    head_id: head_id_s.parse::<u64>().unwrap_or(1),
+                    base_id: base_id_s.parse::<u64>().unwrap_or(1),
+                    patch_id: patch_id_s.parse::<u64>().unwrap_or(1),
+                    owner_team: r.get(0)?,
+                    objection_count: r.get(8)?,
+                    round_has_objection: round_obj_i != 0,
+                    max_objections: r.get(10)?,
+                    judge_grants_used: r.get(11)?,
+                    max_judge_grants: r.get(12)?,
+                    status: parse_circuit_status(&status_s),
+                    ci_state: parse_ci_state(&ci_s).unwrap_or(CiState::Pending),
+                    verifier_team: r.get(15)?,
+                    verifier_verdict: parse_gate_verdict(&ver_v_s).unwrap_or(GateVerdict::Pending),
+                    delivery_team: r.get(18)?,
+                    delivery_verdict: parse_gate_verdict(&del_v_s).unwrap_or(GateVerdict::Pending),
+                    override_objection_granted: r.get(21)?,
+                    residual_accepted_patch_id: res_id_s.and_then(|s| s.parse::<u64>().ok()),
+                    merge_commit_id: m_id_s.and_then(|s| s.parse::<u64>().ok()),
+                    merge_conformity: m_conf_s.as_deref().and_then(parse_merge_conformity),
+                };
+
+                let record = PrCircuitRecord {
+                    pr_number,
+                    owner_team: r.get(1)?,
+                    head_sha: r.get(2)?,
+                    base_sha: r.get(3)?,
+                    patch_hash: r.get(4)?,
+                    objection_count: formal.objection_count,
+                    round_has_objection: formal.round_has_objection,
+                    max_objections: formal.max_objections,
+                    judge_grants_used: formal.judge_grants_used,
+                    max_judge_grants: formal.max_judge_grants,
+                    status: status_s,
+                    ci_state: ci_s,
+                    verifier_team: r.get(16)?,
+                    verifier_verdict: ver_v_s,
+                    delivery_team: r.get(19)?,
+                    delivery_verdict: del_v_s,
+                    override_objection_granted: formal.override_objection_granted,
+                    residual_accepted_patch_hash: r.get(23)?,
+                    merge_commit_sha: r.get(24)?,
+                    merge_conformity: m_conf_s,
+                    updated_ms: u64::try_from(upd_i).unwrap_or(0),
+                };
+                Ok(LoadedCircuit { formal, record })
+            },
+        )
+        .optional()?
+        .ok_or_else(|| TeamLoomError::NotFound(format!("PR #{pr_number} circuit not found")))
+    }
+
+    fn load_durable_task_tx(
+        conn: &Connection,
+        task_id: &str,
+    ) -> Result<DurableTaskRecord, TeamLoomError> {
+        conn.query_row(
+            "SELECT task_id, owner_team, status, restarts, restart_limit,
+                    wait_policy, wait_signals_json, wait_until_ms, last_wake_kind, updated_ms
+             FROM durable_tasks WHERE task_id = ?1",
+            params![task_id],
+            |r| {
+                let sig_s: String = r.get(6)?;
+                let until_i: Option<i64> = r.get(7)?;
+                let upd_i: i64 = r.get(9)?;
+                Ok(DurableTaskRecord {
+                    task_id: r.get(0)?,
+                    owner_team: r.get(1)?,
+                    status: r.get(2)?,
+                    restarts: r.get(3)?,
+                    restart_limit: r.get(4)?,
+                    wait_policy: r.get(5)?,
+                    wait_signals: serde_json::from_str(&sig_s).unwrap_or_default(),
+                    wait_until_ms: until_i.and_then(|v| u64::try_from(v).ok()),
+                    last_wake_kind: r.get(8)?,
+                    updated_ms: u64::try_from(upd_i).unwrap_or(0),
+                })
+            },
+        )
+        .optional()?
+        .ok_or_else(|| TeamLoomError::NotFound(format!("durable task '{task_id}' not found")))
+    }
+
+    fn load_symphony_issue_tx(
+        conn: &Connection,
+        issue_id: &str,
+    ) -> Result<SymphonyWorkItem, TeamLoomError> {
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT item_json FROM symphony_issues WHERE issue_id = ?1",
+                params![issue_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(j) = raw else {
+            return Err(TeamLoomError::NotFound(format!(
+                "symphony issue '{issue_id}' not found"
+            )));
+        };
+        serde_json::from_str(&j).map_err(|e| TeamLoomError::Storage(e.to_string()))
+    }
+
+    fn load_all_symphony_issues_tx(
+        conn: &Connection,
+    ) -> Result<Vec<SymphonyWorkItem>, TeamLoomError> {
+        let mut stmt =
+            conn.prepare("SELECT item_json FROM symphony_issues ORDER BY issue_id ASC")?;
+        let rows = stmt.query_map([], |r| {
+            let j: String = r.get(0)?;
+            Ok(serde_json::from_str::<SymphonyWorkItem>(&j).ok())
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            if let Some(item) = r? {
+                out.push(item);
+            }
+        }
+        Ok(out)
+    }
+}
+
+struct LoadedCircuit {
+    formal: CircuitState,
+    record: PrCircuitRecord,
+}
+
+/// Parse an actor role identifier string.
+pub fn parse_actor_role(raw: &str) -> Result<ActorRole, TeamLoomError> {
+    match raw {
+        "pm-header" => Ok(ActorRole::PmHeader),
+        "pm-pair" => Ok(ActorRole::PmPair),
+        "operator" => Ok(ActorRole::Operator),
+        "builder" => Ok(ActorRole::Builder),
+        "pr-verifier" => Ok(ActorRole::PrVerifier),
+        "delivery-reviewer" => Ok(ActorRole::DeliveryReviewer),
+        "tester" => Ok(ActorRole::Tester),
+        "env-ops" => Ok(ActorRole::EnvOps),
+        "historical-pm" => Ok(ActorRole::HistoricalPm),
+        other => Err(TeamLoomError::InvalidInput(format!(
+            "unknown actor role '{other}'"
+        ))),
+    }
+}
+
+/// Format an `ActorRole` to canonical kebab-case.
+pub fn format_actor_role(role: ActorRole) -> &'static str {
+    match role {
+        ActorRole::PmHeader => "pm-header",
+        ActorRole::PmPair => "pm-pair",
+        ActorRole::Operator => "operator",
+        ActorRole::Builder => "builder",
+        ActorRole::PrVerifier => "pr-verifier",
+        ActorRole::DeliveryReviewer => "delivery-reviewer",
+        ActorRole::Tester => "tester",
+        ActorRole::EnvOps => "env-ops",
+        ActorRole::HistoricalPm => "historical-pm",
+    }
+}
+
+fn parse_seat_state(raw: &str) -> Result<SeatState, TeamLoomError> {
+    match raw {
+        "active" => Ok(SeatState::Active),
+        "idle" => Ok(SeatState::Idle),
+        "working" => Ok(SeatState::Working),
+        "paused" => Ok(SeatState::Paused),
+        "quota_cooldown" => Ok(SeatState::QuotaCooldown),
+        "offline" => Ok(SeatState::Offline),
+        "retired" => Ok(SeatState::Retired),
+        other => Err(TeamLoomError::InvalidInput(format!(
+            "unknown seat state '{other}'"
+        ))),
+    }
+}
+
+fn format_seat_state(st: SeatState) -> &'static str {
+    match st {
+        SeatState::Active => "active",
+        SeatState::Idle => "idle",
+        SeatState::Working => "working",
+        SeatState::Paused => "paused",
+        SeatState::QuotaCooldown => "quota_cooldown",
+        SeatState::Offline => "offline",
+        SeatState::Retired => "retired",
+    }
+}
+
+fn parse_optional_quota_timestamp(raw: Option<&str>) -> (Option<u64>, bool) {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (None, false);
+    };
+    if let Ok(ms) = s.parse::<u64>() {
+        return (Some(ms), false);
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+        if let Ok(ms) = u64::try_from(dt.timestamp_millis()) {
+            return (Some(ms), false);
+        }
+    }
+    (None, true)
+}
+
+fn parse_a2a_kind(raw: &str) -> Result<A2aMessageKind, TeamLoomError> {
+    match raw {
+        "dispatch" => Ok(A2aMessageKind::Dispatch),
+        "question" => Ok(A2aMessageKind::Question),
+        "critique" => Ok(A2aMessageKind::Critique),
+        "decision" => Ok(A2aMessageKind::Decision),
+        "result" | "review_verdict" => Ok(A2aMessageKind::Result),
+        "progress" => Ok(A2aMessageKind::Progress),
+        "ack" => Ok(A2aMessageKind::Ack),
+        "handoff" | "ratify" => Ok(A2aMessageKind::Decision),
+        other => Err(TeamLoomError::InvalidInput(format!(
+            "unknown A2A message kind '{other}'"
+        ))),
+    }
+}
+
+fn format_a2a_kind(kind: A2aMessageKind) -> &'static str {
+    match kind {
+        A2aMessageKind::Dispatch => "dispatch",
+        A2aMessageKind::Question => "question",
+        A2aMessageKind::Critique => "critique",
+        A2aMessageKind::Decision => "decision",
+        A2aMessageKind::Result => "result",
+        A2aMessageKind::Progress => "progress",
+        A2aMessageKind::Ack => "ack",
+        A2aMessageKind::Handoff => "handoff",
+    }
+}
+
+fn parse_message_status(raw: &str) -> MessageStatus {
+    match raw {
+        "delivered" => MessageStatus::Delivered,
+        "acked" => MessageStatus::Acked,
+        _ => MessageStatus::Queued,
+    }
+}
+
+fn parse_ci_state(raw: &str) -> Result<CiState, TeamLoomError> {
+    match raw {
+        "pending" => Ok(CiState::Pending),
+        "success" => Ok(CiState::Success),
+        "failure" => Ok(CiState::Failure),
+        other => Err(TeamLoomError::InvalidInput(format!(
+            "unknown CI state '{other}'"
+        ))),
+    }
+}
+
+fn format_ci_state(st: CiState) -> &'static str {
+    match st {
+        CiState::Pending => "pending",
+        CiState::Success => "success",
+        CiState::Failure => "failure",
+    }
+}
+
+fn parse_gate_verdict(raw: &str) -> Result<GateVerdict, TeamLoomError> {
+    match raw {
+        "pending" => Ok(GateVerdict::Pending),
+        "pass" => Ok(GateVerdict::Pass),
+        "hold" => Ok(GateVerdict::Hold),
+        other => Err(TeamLoomError::InvalidInput(format!(
+            "unknown gate verdict '{other}'"
+        ))),
+    }
+}
+
+fn format_gate_verdict(v: GateVerdict) -> &'static str {
+    match v {
+        GateVerdict::Pending => "pending",
+        GateVerdict::Pass => "pass",
+        GateVerdict::Hold => "hold",
+    }
+}
+
+fn parse_circuit_status(raw: &str) -> CircuitStatus {
+    match raw {
+        "remediating" => CircuitStatus::Remediating,
+        "tripped_gate_loop" => CircuitStatus::TrippedGateLoop,
+        "merged" => CircuitStatus::Merged,
+        "abandoned" => CircuitStatus::Abandoned,
+        _ => CircuitStatus::Open,
+    }
+}
+
+fn format_circuit_status(st: CircuitStatus) -> &'static str {
+    match st {
+        CircuitStatus::Open => "open",
+        CircuitStatus::Remediating => "remediating",
+        CircuitStatus::TrippedGateLoop => "tripped_gate_loop",
+        CircuitStatus::Merged => "merged",
+        CircuitStatus::Abandoned => "abandoned",
+    }
+}
+
+fn parse_merge_conformity(raw: &str) -> Option<MergeConformity> {
+    match raw {
+        "conforming" => Some(MergeConformity::Conforming),
+        "out_of_band" => Some(MergeConformity::OutOfBand),
+        _ => None,
+    }
+}
+
+fn format_merge_conformity(c: MergeConformity) -> &'static str {
+    match c {
+        MergeConformity::Conforming => "conforming",
+        MergeConformity::OutOfBand => "out_of_band",
+    }
+}
+
+fn parse_teamwork_run_state(raw: &str) -> Result<TeamworkRunState, TeamLoomError> {
+    match raw {
+        "planned" => Ok(TeamworkRunState::Planned),
+        "running" => Ok(TeamworkRunState::Running),
+        "verifying" => Ok(TeamworkRunState::Verifying),
+        "completed" => Ok(TeamworkRunState::Completed),
+        "halted" => Ok(TeamworkRunState::Halted),
+        other => Err(TeamLoomError::InvalidInput(format!(
+            "unknown teamwork run state '{other}'"
+        ))),
+    }
+}
+
+fn format_teamwork_run_state(st: TeamworkRunState) -> &'static str {
+    match st {
+        TeamworkRunState::Planned => "planned",
+        TeamworkRunState::Running => "running",
+        TeamworkRunState::Verifying => "verifying",
+        TeamworkRunState::Completed => "completed",
+        TeamworkRunState::Halted => "halted",
+    }
+}
+
+fn parse_durable_status(raw: &str) -> Result<DurableStatus, TeamLoomError> {
+    match raw {
+        "runnable" => Ok(DurableStatus::Runnable),
+        "running" => Ok(DurableStatus::Running),
+        "sleeping" => Ok(DurableStatus::Sleeping),
+        "terminal" => Ok(DurableStatus::Terminal),
+        "faulted" => Ok(DurableStatus::Faulted),
+        "aborted" => Ok(DurableStatus::Aborted),
+        other => Err(TeamLoomError::InvalidInput(format!(
+            "unknown durable status '{other}'"
+        ))),
+    }
+}
+
+fn format_durable_status(st: DurableStatus) -> &'static str {
+    match st {
+        DurableStatus::Runnable => "runnable",
+        DurableStatus::Running => "running",
+        DurableStatus::Sleeping => "sleeping",
+        DurableStatus::Terminal => "terminal",
+        DurableStatus::Faulted => "faulted",
+        DurableStatus::Aborted => "aborted",
+    }
+}
+
+fn parse_slot_state(raw: &str) -> SignalSlotState {
+    match raw {
+        "available" => SignalSlotState::Available,
+        "consumed" => SignalSlotState::Consumed,
+        "expired" => SignalSlotState::Expired,
+        _ => SignalSlotState::Absent,
+    }
+}
+
+fn format_slot_state(st: SignalSlotState) -> &'static str {
+    match st {
+        SignalSlotState::Absent => "absent",
+        SignalSlotState::Available => "available",
+        SignalSlotState::Consumed => "consumed",
+        SignalSlotState::Expired => "expired",
+    }
+}
+
+fn format_wait_policy(p: WaitPolicy) -> &'static str {
+    match p {
+        WaitPolicy::Any => "any",
+        WaitPolicy::All => "all",
+    }
+}
+
+fn format_wake_kind(w: WakeKind) -> &'static str {
+    match w {
+        WakeKind::StillSleeping => "still_sleeping",
+        WakeKind::EarlySignal => "early_signal",
+        WakeKind::LiveSignal => "live_signal",
+        WakeKind::DeadlineExpired => "deadline_expired",
+    }
+}
+
+fn format_symphony_phase(p: SymphonyPhase) -> &'static str {
+    match p {
+        SymphonyPhase::Prepare => "prepare",
+        SymphonyPhase::Join => "join",
+        SymphonyPhase::Review => "review",
+        SymphonyPhase::Ci => "ci",
+        SymphonyPhase::Merge => "merge",
+        SymphonyPhase::Lab => "lab",
+        SymphonyPhase::Accept => "accept",
+    }
+}

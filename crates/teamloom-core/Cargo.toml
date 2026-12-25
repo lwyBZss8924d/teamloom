@@ -1,0 +1,23 @@
+[package]
+name = "teamloom-core"
+description = "Durable SQLite WAL state engine, heterogeneous CLI swarm runtime, duplex A2A queue, and SDK for teamloom."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+chrono.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+teamloom-formal.workspace = true
+teamloom-symphony.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

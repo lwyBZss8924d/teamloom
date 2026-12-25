@@ -1,0 +1,14 @@
+msrv = "1.96.0"
+too-many-arguments-threshold = 7
+cognitive-complexity-threshold = 30
+doc-valid-idents = [
+    "TeamLoom",
+    "GitHub",
+    "OpenAI",
+    "SQLite",
+    "Luau",
+    "Verus",
+    "Symphony",
+    "Kanban",
+    "A2A",
+]

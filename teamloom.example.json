@@ -1,0 +1,58 @@
+{
+  "schema": "teamloom.config/v1",
+  "project_name": "example-project",
+  "bind_addr": "127.0.0.1:47492",
+  "database_path": "./.teamloom/state.sqlite",
+  "shared_workspace_dir": "./.teamloom/shared",
+  "workflow_file": "./WORKFLOW.md",
+  "auth": {
+    "operator_token_env": "TEAMLOOM_OPERATOR_TOKEN",
+    "require_per_seat_tokens": true
+  },
+  "scrum": {
+    "default_max_objections": 2,
+    "max_judge_grants": 2,
+    "protected_base_branch": "dev"
+  },
+  "symphony": {
+    "mode": "active_build",
+    "default_lease_ms": 1800000,
+    "ceilings": {
+      "active_per_pool": 4,
+      "active_all": 12,
+      "open_trees": 16,
+      "final_check_wip": 4,
+      "merge_queues": 1,
+      "lab_slots": 2
+    },
+    "pools": [
+      {
+        "pool_id": "builder-pool",
+        "kind": "builder",
+        "budget_cap_ms": 86400000
+      },
+      {
+        "pool_id": "verifier-pool",
+        "kind": "review",
+        "budget_cap_ms": 43200000
+      }
+    ]
+  },
+  "hosts": [
+    {
+      "name": "workstation",
+      "transport": "local",
+      "workspace_root": "/path/to/workspace",
+      "multiplexer": "tern_or_tmux",
+      "clients": ["agy", "codex", "claude"]
+    },
+    {
+      "name": "worker-node-01",
+      "transport": "ssh",
+      "ssh_target": "worker-node-01.example.internal",
+      "workspace_root": "/path/to/workspace",
+      "multiplexer": "tern_or_tmux",
+      "clients": ["claude", "agy", "codex"]
+    }
+  ]
+}

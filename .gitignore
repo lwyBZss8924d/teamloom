@@ -1,0 +1,10 @@
+/target/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.env
+.env.*
+*.key
+*.pem
+teamloom.local.json
+.DS_Store
