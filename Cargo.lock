@@ -850,8 +850,9 @@ dependencies = [
 
 [[package]]
 name = "teamloom-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
+ "axum",
  "clap",
  "serde",
  "serde_json",
@@ -860,11 +861,13 @@ dependencies = [
  "teamloom-server",
  "teamloom-symphony",
  "tokio",
+ "tower",
+ "uuid",
 ]
 
 [[package]]
 name = "teamloom-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "chrono",
  "rusqlite",
@@ -879,14 +882,14 @@ dependencies = [
 
 [[package]]
 name = "teamloom-formal"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "vstd",
 ]
 
 [[package]]
 name = "teamloom-server"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "axum",
  "serde",
@@ -901,7 +904,7 @@ dependencies = [
 
 [[package]]
 name = "teamloom-symphony"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde",
  "serde_json",

@@ -18,6 +18,11 @@
   - Every sprint mutation verifies `expected_version == current_version`, advances `version + 1`, clears stale `blocker`/`done_at_ms` fields, and preserves `done <= live_non_canceled <= total`.
 - **`LAW-04` · Four-Eye Separation Re-Checked at Merge-Permit Time**:
   - Builder, active `pm-header`, independent `verifier`, and `delivery` reviewer must be distinct seats; `request_merge_permit` re-verifies four-eye independence against the live requester (preventing a reviewer who later rotated into `pm-header` from merging on their own earlier `PASS`) and forbids reassigning a reviewer while a gate holds `Hold` on the current patch.
+- **`LAW-05` · Bounded Pair-PM Fast-Decision & Anti-Meta-Governance Pact (`max_pair_exchanges = 1`)**:
+  - Pairing `pm-header` with `pm-pair` removes single-PM bottlenecks and catches factual errors quickly, and MUST NEVER degrade into multi-round bilateral PM ping-pong or meta-review paralysis (`teamloom_formal::pair_pact`).
+  - **Single-Exchange Ceiling (`exchanges <= 1`)**: Every bilateral preflight, plan, or governance consultation settles in at most **one** single-pass response (`Propose -> 1-Pass Amend/Approve -> Execute`). Opening a second debate round returns `MetaLoopForbidden`.
+  - **Deterministic Single-Step Tie-Breaking & Bounded SLA**: Amendments backed by objective repository command output (`git rev-parse`, `git patch-id --verbatim`, actual test exit status) take effect immediately (`AdoptedRepoBackedAmendment`); subjective disagreements without repository counter-evidence settle immediately in the same exchange to the smaller, reversible option (`SmallerReversibleDefault`). If a consultation exceeds its bounded SLA window (`<= 15 min`), `pm-header` settles via `DefaultGoSlaExpired` and proceeds.
+  - **Asymmetric Authority & Product-First Non-Blocking Rule**: `pm-header` executes routine Swarm Map-Reduce dispatches, protected merges meeting `LAW-02`, and CAS Kanban flushes autonomously without asking `pm-pair` for routine permission; `pm-pair` acts only on tripped `LAW-01` circuits, single-pass preflight sanity checks, and assigned non-author `pr-verifier` reviews. Non-security/non-data-loss internal harness backlog items never block product PR delivery.
 
 ## 2. Unified Symphony & PR Circuit Single-Truth View
 

@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use axum::extract::{Query, State};
+use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
@@ -87,6 +87,7 @@ pub fn build_router(store: Arc<TeamLoomStore>) -> Router {
         .route("/api/symphony/recover", post(handle_recover_issue))
         .route("/api/symphony/accept", post(handle_accept_issue))
         .route("/api/symphony/invalidate", post(handle_invalidate_issue))
+        .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
         .with_state(state)
 }
 
@@ -144,6 +145,24 @@ fn require_operator(caller: &AuthenticatedCaller, action: &str) -> Result<(), Ap
     Ok(())
 }
 
+fn require_pm_or_operator(caller: &AuthenticatedCaller, action: &str) -> Result<(), ApiError> {
+    if !caller.is_operator
+        && !matches!(
+            caller.bound_role,
+            Some(
+                teamloom_formal::circuit::ActorRole::PmHeader
+                    | teamloom_formal::circuit::ActorRole::PmPair
+            )
+        )
+    {
+        return Err(TeamLoomError::Forbidden(format!(
+            "only operator, pm-header, or pm-pair may perform '{action}'"
+        ))
+        .into());
+    }
+    Ok(())
+}
+
 fn enforce_actor_matches_caller(
     state: &AppState,
     caller: &AuthenticatedCaller,
@@ -172,9 +191,7 @@ fn enforce_actor_matches_caller(
 }
 
 async fn handle_health() -> impl IntoResponse {
-    Json(
-        serde_json::json!({ "ok": true, "service": "teamloom", "version": env!("CARGO_PKG_VERSION") }),
-    )
+    Json(serde_json::json!({ "ok": true }))
 }
 
 async fn handle_status(
@@ -213,7 +230,7 @@ struct UpsertSeatReq {
     session_id: Option<String>,
     pane_id: Option<String>,
     worktree: Option<String>,
-    state: String,
+    state: Option<String>,
     quota_until: Option<String>,
     epoch: Option<u64>,
     seat_token: Option<String>,
@@ -246,6 +263,17 @@ async fn handle_upsert_seat(
             .into());
         }
     }
+    let now = now_epoch_ms();
+    let effective_state = match req.state.as_deref() {
+        Some(s) => s.to_string(),
+        None => state
+            .store
+            .list_seats(0)?
+            .into_iter()
+            .find(|s| s.team_name == req.team_name)
+            .map(|s| s.state)
+            .unwrap_or_else(|| "active".to_string()),
+    };
     let rec = state.store.upsert_seat(
         &req.team_name,
         &req.role,
@@ -254,11 +282,11 @@ async fn handle_upsert_seat(
         req.session_id.as_deref(),
         req.pane_id.as_deref(),
         req.worktree.as_deref(),
-        &req.state,
+        &effective_state,
         req.quota_until.as_deref(),
         req.epoch,
         req.seat_token.as_deref(),
-        now_epoch_ms(),
+        now,
     )?;
     Ok(Json(rec))
 }
@@ -317,7 +345,49 @@ async fn handle_a2a_send(
 ) -> Result<impl IntoResponse, ApiError> {
     let caller = require_bearer(&state, &headers)?;
     enforce_actor_matches_caller(&state, &caller, Some(&req.from_team))?;
-    let rec = state.store.send_a2a(req, now_epoch_ms())?;
+    let now = now_epoch_ms();
+    let rec = state.store.send_a2a(req, now)?;
+    if rec.wake_pending && rec.target_kind == "team" {
+        let store_bg = state.store.clone();
+        let target_team = rec.target_value.clone();
+        let sender_team = rec.from_team.clone();
+        let msg_id = rec.msg_id.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Ok(seats) = store_bg.list_seats(now) {
+                if let Some(seat) = seats.into_iter().find(|s| s.team_name == target_team) {
+                    if let Some(pane) = seat.pane_id {
+                        let transport = if matches!(seat.host.as_str(), "localhost" | "127.0.0.1") {
+                            teamloom_core::runtime::HostTransport::Local
+                        } else {
+                            teamloom_core::runtime::HostTransport::Ssh { target: seat.host }
+                        };
+                        let ctrl = teamloom_core::runtime::RuntimeController;
+                        let delivered = ctrl
+                            .inject_wake_notice(
+                                &transport,
+                                teamloom_core::runtime::MultiplexerKind::Tern,
+                                &pane,
+                                &target_team,
+                                &sender_team,
+                                &msg_id,
+                            )
+                            .unwrap_or(false)
+                            || ctrl
+                                .inject_wake_notice(
+                                    &transport,
+                                    teamloom_core::runtime::MultiplexerKind::Tmux,
+                                    &pane,
+                                    &target_team,
+                                    &sender_team,
+                                    &msg_id,
+                                )
+                                .unwrap_or(false);
+                        let _ = store_bg.record_wake_attempt(&msg_id, delivered);
+                    }
+                }
+            }
+        });
+    }
     Ok(Json(rec))
 }
 
@@ -768,7 +838,8 @@ async fn handle_create_durable(
     headers: HeaderMap,
     Json(req): Json<CreateDurableReq>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _caller = require_bearer(&state, &headers)?;
+    let caller = require_bearer(&state, &headers)?;
+    enforce_actor_matches_caller(&state, &caller, Some(&req.owner_team))?;
     let rec = state.store.create_durable_task(
         &req.task_id,
         &req.owner_team,
@@ -791,7 +862,9 @@ async fn handle_park_durable(
     headers: HeaderMap,
     Json(req): Json<ParkDurableReq>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _caller = require_bearer(&state, &headers)?;
+    let caller = require_bearer(&state, &headers)?;
+    let existing = state.store.get_durable_task(&req.task_id)?;
+    enforce_actor_matches_caller(&state, &caller, Some(&existing.owner_team))?;
     let pol = if req.policy.eq_ignore_ascii_case("all") {
         WaitPolicy::All
     } else {
@@ -845,7 +918,9 @@ async fn handle_restart_durable(
     headers: HeaderMap,
     Json(req): Json<RestartDurableReq>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _caller = require_bearer(&state, &headers)?;
+    let caller = require_bearer(&state, &headers)?;
+    let existing = state.store.get_durable_task(&req.task_id)?;
+    enforce_actor_matches_caller(&state, &caller, Some(&existing.owner_team))?;
     let rec = state
         .store
         .record_durable_restart(&req.task_id, now_epoch_ms())?;
@@ -890,6 +965,32 @@ async fn handle_apply_kanban(
 ) -> Result<impl IntoResponse, ApiError> {
     let caller = require_bearer(&state, &headers)?;
     enforce_actor_matches_caller(&state, &caller, Some(&req.actor))?;
+    let is_pm_or_op = caller.is_operator
+        || matches!(
+            caller.bound_role,
+            Some(
+                teamloom_formal::circuit::ActorRole::PmHeader
+                    | teamloom_formal::circuit::ActorRole::PmPair
+            )
+        );
+    if !is_pm_or_op {
+        let existing_sprints = state.store.list_kanban_sprints()?;
+        let prev_sprint = existing_sprints.iter().find(|s| s.scope == req.scope);
+        for card in &req.cards {
+            let prev_owner = prev_sprint
+                .and_then(|s| s.cards.get(&card.card_id))
+                .and_then(|c| c.owner_team.as_deref());
+            let new_owner = card.owner_team.as_deref().or(prev_owner);
+            if new_owner != caller.bound_team_name.as_deref()
+                || (prev_owner.is_some() && prev_owner != caller.bound_team_name.as_deref())
+            {
+                return Err(TeamLoomError::Forbidden(
+                    "non-PM seat may only update Kanban cards owned by its own team".to_string(),
+                )
+                .into());
+            }
+        }
+    }
     let res = state.store.apply_kanban_sprint(
         &req.scope,
         req.expected_version,
@@ -969,7 +1070,9 @@ async fn handle_complete_phase(
     headers: HeaderMap,
     Json(req): Json<CompletePhaseReq>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _caller = require_bearer(&state, &headers)?;
+    let caller = require_bearer(&state, &headers)?;
+    let existing = state.store.get_symphony_issue(&req.issue_id)?;
+    enforce_actor_matches_caller(&state, &caller, existing.holder_team.as_deref())?;
     let item = state.store.complete_symphony_phase(
         &req.issue_id,
         req.expected_version,
@@ -983,7 +1086,8 @@ async fn handle_sweep_timeouts(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _caller = require_bearer(&state, &headers)?;
+    let caller = require_bearer(&state, &headers)?;
+    require_pm_or_operator(&caller, "sweep-symphony-timeouts")?;
     let fenced = state.store.sweep_symphony_timeouts(now_epoch_ms())?;
     Ok(Json(serde_json::json!({ "fenced_uncertain": fenced })))
 }
@@ -1000,7 +1104,8 @@ async fn handle_recover_issue(
     headers: HeaderMap,
     Json(req): Json<RecoverIssueReq>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _caller = require_bearer(&state, &headers)?;
+    let caller = require_bearer(&state, &headers)?;
+    require_pm_or_operator(&caller, "recover-symphony-issue")?;
     let item = state.store.recover_symphony_issue(
         &req.issue_id,
         req.expected_version,
@@ -1046,7 +1151,8 @@ async fn handle_invalidate_issue(
     headers: HeaderMap,
     Json(req): Json<InvalidateIssueReq>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _caller = require_bearer(&state, &headers)?;
+    let caller = require_bearer(&state, &headers)?;
+    require_pm_or_operator(&caller, "invalidate-symphony-issue")?;
     let (item, pts) = state.store.invalidate_symphony_issue(
         &req.issue_id,
         req.expected_version,
@@ -1125,7 +1231,11 @@ async fn handle_board_state(
         )
         .into());
     }
-    let snap = state.store.status_snapshot(now_epoch_ms())?;
+    let mut snap = state.store.status_snapshot(now_epoch_ms())?;
+    for seat in &mut snap.teams {
+        seat.session_id = None;
+        seat.worktree = None;
+    }
     Ok(Json(snap))
 }
 
@@ -1521,7 +1631,7 @@ const BOARD_HTML: &str = r#"<!doctype html>
       const seats = SNAP.teams || [];
       document.getElementById('seats-table').innerHTML = seats.length ? `
         <table>
-          <thead><tr><th>Team Seat</th><th>Role</th><th>Host</th><th>CLI Client</th><th>State</th><th>Session ID</th><th>Tern Pane</th><th>Epoch</th></tr></thead>
+          <thead><tr><th>Team Seat</th><th>Role</th><th>Host</th><th>CLI Client</th><th>State</th><th>Tern Pane</th><th>Epoch</th></tr></thead>
           <tbody>
             ${seats.map(t => `
               <tr>
@@ -1530,7 +1640,6 @@ const BOARD_HTML: &str = r#"<!doctype html>
                 <td class="mono">${esc(t.host)}</td>
                 <td class="mono">${esc(t.client)}</td>
                 <td><span class="badge ${badgeClass(t.state)} mono">${esc(t.state)}</span></td>
-                <td class="mono">${esc(t.session_id || '-')}</td>
                 <td class="mono">${esc(t.pane_id || '-')}</td>
                 <td class="mono">${t.epoch}</td>
               </tr>

@@ -1,29 +1,31 @@
 //! `teamloom` command-line interface for PM governance, Multi-Host Swarm orchestration,
 //! Duplex A2A messaging, Symphony pools, Durable tasks, and Scrum Kanban management.
 //!
-//! Supports both local SQLite WAL mode (`--db`) and multi-host remote HTTP client mode
-//! (`--url http://host:port` + `--token <bearer>`), allowing heterogeneous AI Engineer seats
-//! across hosts to share one live `teamloom server`.
+//! Per specification rules `O4` and `O8`, the CLI contains zero duplicate governance rules: every
+//! stateful command routes through the authenticated `teamloom-server` HTTP layer—either over TCP
+//! (`--url http://host:port`) or via an in-process Axum router (`--db <path>`).
 
 use std::fs;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use axum::body::{to_bytes, Body};
+use axum::http::{header, Method, Request};
+use axum::Router;
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 use teamloom_core::runtime::{
     build_cli_launch_command_with_policy, ClientKind, DaemonLaunchSpec, HostTransport,
     MultiplexerKind,
 };
-use teamloom_core::sdk::{dynamic_teamwork, pm_scrum, DynamicTeamworkPlan};
-use teamloom_core::store::{now_epoch_ms, AttachmentRef, SendA2aRequest, TeamLoomStore};
+use teamloom_core::store::{AttachmentRef, SendA2aRequest, TeamLoomStore};
 use teamloom_core::TeamLoomError;
-use teamloom_formal::durable::WaitPolicy;
 use teamloom_formal::kanban_cas::KanbanCardState;
-use teamloom_symphony::{KanbanCard, SymphonyPoolSpec, SymphonyWorkItem, WorkflowPolicy};
+use teamloom_symphony::{KanbanCard, WorkflowPolicy};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tower::ServiceExt;
 
 #[derive(Parser)]
 #[command(
@@ -35,18 +37,21 @@ struct Cli {
     /// Optional remote `teamloom server` base URL (e.g. `http://127.0.0.1:47492`) for multi-host client mode.
     #[arg(long, env = "TEAMLOOM_URL")]
     url: Option<String>,
-    /// Per-seat or operator Bearer token for `--url` HTTP client mode.
-    #[arg(long, env = "TEAMLOOM_TOKEN")]
+    /// Per-seat or operator Bearer token (`hide_env_values = true` prevents `--help` leakage).
+    #[arg(long, env = "TEAMLOOM_TOKEN", hide_env_values = true)]
     token: Option<String>,
-    /// Path to SQLite WAL state database (used by `server` or local direct mode when `--url` is unset).
+    /// Path to SQLite WAL state database (used by `server` or in-process service mode when `--url` is unset).
     #[arg(long, default_value = ".teamloom/state.sqlite", env = "TEAMLOOM_DB")]
     db: PathBuf,
     /// Path to confined shared cross-host artifact workspace.
     #[arg(long, default_value = ".teamloom/shared", env = "TEAMLOOM_SHARED_DIR")]
     shared_dir: PathBuf,
-    /// Operator Bearer token used to bootstrap `server` or local direct mode.
-    #[arg(long, env = "TEAMLOOM_OPERATOR_TOKEN")]
+    /// Operator Bearer token used to bootstrap `server` or authenticate operator actions.
+    #[arg(long, env = "TEAMLOOM_OPERATOR_TOKEN", hide_env_values = true)]
     operator_token: Option<String>,
+    /// Emit structured JSON output (default output format of `teamloom`).
+    #[arg(long, global = true, default_value_t = false)]
+    json: bool,
     #[command(subcommand)]
     command: Commands,
 }
@@ -58,6 +63,9 @@ enum Commands {
         /// Bind `host:port` (defaults to loopback `127.0.0.1:47492`).
         #[arg(long, default_value = "127.0.0.1:47492", env = "TEAMLOOM_BIND")]
         bind: SocketAddr,
+        /// Explicitly authorize binding a non-loopback LAN interface without TLS (rule `O4`).
+        #[arg(long, default_value_t = false, env = "TEAMLOOM_ALLOW_INSECURE_LAN")]
+        allow_insecure_lan: bool,
     },
     /// Inspect complete multi-host swarm, Kanban, Symphony, A2A, laws, and PR circuit telemetry.
     Status,
@@ -142,8 +150,8 @@ enum SwarmAction {
         host: String,
         #[arg(long)]
         client: String,
-        #[arg(long, default_value = "active")]
-        state: String,
+        #[arg(long)]
+        state: Option<String>,
         #[arg(long)]
         session_id: Option<String>,
         #[arg(long)]
@@ -203,7 +211,6 @@ enum A2aAction {
         subject: String,
         #[arg(long)]
         body_file: PathBuf,
-        /// Optional JSON file containing `Vec<AttachmentRef>` to bind to this envelope.
         #[arg(long)]
         attachments_file: Option<PathBuf>,
         #[arg(long, default_value_t = false)]
@@ -251,7 +258,7 @@ enum WorkspaceAction {
 enum ScrumAction {
     /// List all tracked PR circuits.
     List,
-    /// Register a pull request circuit.
+    /// Register a pull request circuit (`--diff-file` is required so diffs are never invented).
     Register {
         #[arg(long)]
         pr: u32,
@@ -264,7 +271,7 @@ enum ScrumAction {
         #[arg(long)]
         base_sha: String,
         #[arg(long)]
-        diff_file: Option<PathBuf>,
+        diff_file: PathBuf,
         #[arg(long)]
         max_objections: Option<u32>,
     },
@@ -277,7 +284,7 @@ enum ScrumAction {
         #[arg(long)]
         base_sha: String,
         #[arg(long)]
-        diff_file: Option<PathBuf>,
+        diff_file: PathBuf,
     },
     /// Record CI rollup for a PR head commit (operator / repo-sync).
     Ci {
@@ -374,7 +381,7 @@ enum KanbanAction {
         #[arg(long)]
         card_id: String,
         #[arg(long)]
-        title: String,
+        title: Option<String>,
         #[arg(long)]
         state: String,
         #[arg(long)]
@@ -470,6 +477,30 @@ enum DurableAction {
     },
 }
 
+enum TransportBackend {
+    Remote(String),
+    InProcess(Router),
+}
+
+impl TransportBackend {
+    async fn call(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        bearer: Option<&str>,
+        body: Option<&Value>,
+    ) -> Result<Value, TeamLoomError> {
+        match self {
+            Self::Remote(base_url) => {
+                http_call(base_url, method, path_and_query, bearer, body).await
+            }
+            Self::InProcess(app) => {
+                in_process_call(app, method, path_and_query, bearer, body).await
+            }
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() {
     if let Err(err) = run().await {
@@ -485,512 +516,116 @@ async fn main() {
 
 async fn run() -> Result<(), TeamLoomError> {
     let cli = Cli::parse();
+    let _ = cli.json;
     let bearer = cli.token.clone().or_else(|| cli.operator_token.clone());
 
-    if let Some(base_url) = cli.url.as_deref() {
-        return run_remote(base_url, bearer.as_deref(), cli.command).await;
-    }
-
-    let store = Arc::new(TeamLoomStore::open(
-        &cli.db,
-        &cli.shared_dir,
-        cli.operator_token.as_deref(),
-    )?);
-    let now = now_epoch_ms();
-
     match cli.command {
-        Commands::Server { bind } => {
-            teamloom_server::serve(bind, store).await?;
+        Commands::Server {
+            bind,
+            allow_insecure_lan,
+        } => {
+            if cli.url.is_some() {
+                return Err(TeamLoomError::InvalidInput(
+                    "`teamloom server` cannot run with `--url` client mode".to_string(),
+                ));
+            }
+            if !bind.ip().is_loopback() && !allow_insecure_lan {
+                return Err(TeamLoomError::InvalidInput(format!(
+                    "refusing to bind non-loopback address '{bind}' without encrypted transport or --allow-insecure-lan (rule O4)"
+                )));
+            }
+            let store = Arc::new(TeamLoomStore::open(
+                &cli.db,
+                &cli.shared_dir,
+                cli.operator_token.as_deref(),
+            )?);
+            return teamloom_server::serve(bind, store).await;
         }
-        Commands::Status => {
-            print_json(&store.status_snapshot(now)?)?;
-        }
-        Commands::Events { since, limit } => {
-            print_json(&store.list_audit_events(since, limit)?)?;
-        }
-        Commands::Board { action } => match action {
-            BoardAction::Pair => {
-                let code = store.create_board_pairing_code(now)?;
-                print_json(&json!({
-                    "code_12hex": code,
-                    "approve_command": format!("teamloom board approve {code}"),
-                }))?;
-            }
-            BoardAction::Approve { code } => {
-                let tok = store.approve_board_pairing_code(&code, now)?;
-                print_json(&json!({ "ok": true, "board_session_token": tok }))?;
-            }
-        },
-        Commands::Swarm { action } => match action {
-            SwarmAction::List => {
-                print_json(&store.list_seats(now)?)?;
-            }
-            SwarmAction::Upsert {
-                team,
-                role,
-                host,
-                client,
-                state,
-                session_id,
-                pane_id,
-                worktree,
-                quota_until,
-                seat_token,
-            } => {
-                let rec = store.upsert_seat(
-                    &team,
-                    &role,
-                    &host,
-                    &client,
-                    session_id.as_deref(),
-                    pane_id.as_deref(),
-                    worktree.as_deref(),
-                    &state,
-                    quota_until.as_deref(),
-                    None,
-                    seat_token.as_deref(),
-                    now,
-                )?;
-                print_json(&rec)?;
-            }
-            SwarmAction::Handoff {
-                role,
-                from,
-                to,
-                initiator,
-            } => {
-                let is_header = role == "pm-header";
-                let is_op = initiator.is_none();
-                let ep = store.handoff_pm_role(
-                    is_header,
-                    initiator.as_deref(),
-                    is_op,
-                    &from,
-                    &to,
-                    now,
-                )?;
-                print_json(&json!({ "ok": true, "new_leader_epoch": ep }))?;
-            }
-            SwarmAction::LaunchCmd {
-                team,
-                host,
-                client,
-                worktree,
-                session_id,
-                allow_permission_bypass,
-            } => {
-                let spec = DaemonLaunchSpec {
-                    team_name: team,
-                    host_name: host,
-                    transport: HostTransport::Local,
-                    multiplexer: MultiplexerKind::Tern,
-                    client: ClientKind::parse(&client)?,
-                    worktree_dir: worktree,
-                    session_id,
-                    cloud_env: None,
-                };
-                let cmd = build_cli_launch_command_with_policy(&spec, allow_permission_bypass)?;
-                print_json(&json!({ "launch_command": cmd }))?;
-            }
-        },
-        Commands::A2a { action } => match action {
-            A2aAction::Send {
-                from,
-                to,
-                to_role,
-                kind,
-                in_reply_to,
-                idempotency_key,
-                subject,
-                body_file,
-                attachments_file,
-                wake,
-            } => {
-                let body_en = fs::read_to_string(&body_file)?;
-                let attachments: Vec<AttachmentRef> = match attachments_file {
-                    Some(p) => serde_json::from_str(&fs::read_to_string(p)?)
-                        .map_err(|e| TeamLoomError::InvalidInput(e.to_string()))?,
-                    None => Vec::new(),
-                };
-                let rec = store.send_a2a(
-                    SendA2aRequest {
-                        from_team: from,
-                        to_team: to,
-                        to_role_seat: to_role,
-                        kind,
-                        in_reply_to,
-                        idempotency_key,
-                        subject,
-                        body_en,
-                        attachments,
-                        ttl_ms: 86_400_000,
-                        request_wake: wake,
-                    },
-                    now,
-                )?;
-                print_json(&rec)?;
-            }
-            A2aAction::Inbox {
-                team,
-                unread,
-                lease_ms,
-                limit,
-            } => {
-                let msgs = store.pull_inbox(&team, unread, lease_ms, limit, now)?;
-                print_json(&msgs)?;
-            }
-            A2aAction::Ack { msg_id, team } => {
-                let rec = store.ack_a2a(&msg_id, &team, now)?;
-                print_json(&rec)?;
-            }
-        },
-        Commands::Workspace { action } => match action {
-            WorkspaceAction::Put { rel_path, file } => {
-                let bytes = fs::read(&file)?;
-                print_json(&store.put_shared_artifact(&rel_path, &bytes)?)?;
-            }
-            WorkspaceAction::Get {
-                rel_path,
-                expected_sha256,
-            } => {
-                let bytes = store.get_shared_artifact(&rel_path, expected_sha256.as_deref())?;
-                print_json(&json!({
-                    "rel_path": rel_path,
-                    "content_utf8": String::from_utf8_lossy(&bytes),
-                }))?;
-            }
-        },
-        Commands::Scrum { action } => match action {
-            ScrumAction::List => {
-                print_json(&store.list_pr_circuits()?)?;
-            }
-            ScrumAction::Register {
-                pr,
-                caller_team,
-                owner,
-                head_sha,
-                base_sha,
-                diff_file,
-                max_objections,
-            } => {
-                let diff = match diff_file {
-                    Some(p) => fs::read(p)?,
-                    None => head_sha.as_bytes().to_vec(),
-                };
-                let is_op = caller_team.is_none();
-                let rec = store.register_pr_circuit(
-                    pr,
-                    caller_team.as_deref(),
-                    is_op,
-                    &owner,
-                    &head_sha,
-                    &base_sha,
-                    &diff,
-                    0,
-                    max_objections.unwrap_or(2),
-                    None,
-                    2,
-                    now,
-                )?;
-                print_json(&rec)?;
-            }
-            ScrumAction::SyncHead {
-                pr,
-                head_sha,
-                base_sha,
-                diff_file,
-            } => {
-                let diff = match diff_file {
-                    Some(p) => fs::read(p)?,
-                    None => head_sha.as_bytes().to_vec(),
-                };
-                print_json(&store.sync_pr_head(pr, &head_sha, &base_sha, &diff, now)?)?;
-            }
-            ScrumAction::Ci {
-                pr,
-                head_sha,
-                state,
-            } => {
-                print_json(&store.record_pr_ci(pr, &head_sha, &state, now)?)?;
-            }
-            ScrumAction::Review {
-                pr,
-                delivery,
-                reviewer,
-                patch_hash,
-                verdict,
-            } => {
-                print_json(&store.record_pr_review(
-                    pr,
-                    delivery,
-                    &reviewer,
-                    &patch_hash,
-                    &verdict,
-                    now,
-                )?)?;
-            }
-            ScrumAction::JudgeGrant {
-                pr,
-                caller_team,
-                rationale,
-            } => {
-                print_json(&store.judge_grant_next_round(
-                    pr,
-                    Some(&caller_team),
-                    false,
-                    &rationale,
-                    now,
-                )?)?;
-            }
-            ScrumAction::JudgeAcceptResiduals {
-                pr,
-                caller_team,
-                patch_hash,
-                rationale,
-            } => {
-                print_json(&store.judge_accept_residuals(
-                    pr,
-                    Some(&caller_team),
-                    false,
-                    &patch_hash,
-                    &rationale,
-                    now,
-                )?)?;
-            }
-            ScrumAction::MergePermit { pr, requester_team } => {
-                let is_op = requester_team.is_none();
-                print_json(&store.request_merge_permit(
-                    pr,
-                    requester_team.as_deref(),
-                    is_op,
-                    now,
-                )?)?;
-            }
-            ScrumAction::ObserveMerge {
-                pr,
-                head_sha,
-                merge_sha,
-            } => {
-                print_json(&store.observe_pr_merge(pr, &head_sha, &merge_sha, now)?)?;
-            }
-            ScrumAction::Laws => {
-                print_json(&store.list_laws()?)?;
-            }
-            ScrumAction::RatifyLaw {
-                law_id,
-                version,
-                title,
-                body_en,
-                header_team,
-                pair_team,
-            } => {
-                print_json(&store.ratify_law(
-                    &law_id,
-                    version,
-                    &title,
-                    &body_en,
-                    &header_team,
-                    &pair_team,
-                    now,
-                )?)?;
-            }
-            ScrumAction::Cycle { scope, pm_header } => {
-                print_json(&pm_scrum(&store, &scope, &pm_header, now)?)?;
-            }
-        },
-        Commands::Kanban { action } => match action {
-            KanbanAction::List => {
-                print_json(&store.list_kanban_sprints()?)?;
-            }
-            KanbanAction::UpsertCard {
-                scope,
-                card_id,
-                title,
-                state,
-                owner,
-                pr,
-                points,
-                summary,
-                evidence,
-                blocker,
-                expected_version,
-                actor,
-            } => {
-                let card = KanbanCard {
-                    card_id,
-                    title,
-                    state: parse_kanban_state(&state)?,
-                    owner_team: owner,
-                    pr_number: pr,
-                    points,
-                    result_summary: summary,
-                    evidence_ref: evidence,
-                    blocker,
-                    done_at_ms: None,
-                };
-                print_json(&store.apply_kanban_sprint(
-                    &scope,
-                    expected_version,
-                    vec![card],
-                    &actor,
-                    now,
-                )?)?;
-            }
-            KanbanAction::ApplyBatch {
-                scope,
-                cards_file,
-                expected_version,
-                actor,
-            } => {
-                let cards: Vec<KanbanCard> =
-                    serde_json::from_str(&fs::read_to_string(&cards_file)?)
-                        .map_err(|e| TeamLoomError::InvalidInput(e.to_string()))?;
-                print_json(&store.apply_kanban_sprint(
-                    &scope,
-                    expected_version,
-                    cards,
-                    &actor,
-                    now,
-                )?)?;
-            }
-        },
-        Commands::Symphony { action } => match action {
-            SymphonyAction::UpsertPool { file } => {
-                let pool: SymphonyPoolSpec = serde_json::from_str(&fs::read_to_string(&file)?)
-                    .map_err(|e| TeamLoomError::InvalidInput(e.to_string()))?;
-                store.upsert_symphony_pool(&pool)?;
-                print_json(&json!({ "ok": true }))?;
-            }
-            SymphonyAction::UpsertIssue { file } => {
-                let item: SymphonyWorkItem = serde_json::from_str(&fs::read_to_string(&file)?)
-                    .map_err(|e| TeamLoomError::InvalidInput(e.to_string()))?;
-                store.upsert_symphony_issue(&item, now)?;
-                print_json(&json!({ "ok": true }))?;
-            }
-            SymphonyAction::Claim {
-                issue_id,
-                holder_team,
-                lease_ms,
-            } => {
-                let ceilings = teamloom_formal::symphony::CapacityCeilings {
-                    active_per_pool: 4,
-                    active_all: 12,
-                    open_trees: 16,
-                    final_check_wip: 4,
-                    merge_queues: 1,
-                    lab_slots: 2,
-                };
-                let (item, phase) =
-                    store.claim_symphony_issue(&issue_id, &holder_team, ceilings, lease_ms, now)?;
-                print_json(&json!({ "item": item, "effective_phase": format!("{phase:?}") }))?;
-            }
-            SymphonyAction::CompletePhase {
-                issue_id,
-                expected_version,
-            } => {
-                print_json(&store.complete_symphony_phase(&issue_id, expected_version, 0, now)?)?;
-            }
-            SymphonyAction::Accept {
-                issue_id,
-                expected_version,
-                reviewer_team,
-            } => {
-                let (item, pts) = store.accept_symphony_issue(
-                    &issue_id,
-                    expected_version,
-                    &reviewer_team,
-                    now,
-                )?;
-                print_json(&json!({ "item": item, "project_points": pts }))?;
-            }
-        },
-        Commands::Durable { action } => match action {
-            DurableAction::Create {
-                task_id,
-                owner_team,
-                restart_limit,
-            } => {
-                print_json(&store.create_durable_task(
-                    &task_id,
-                    &owner_team,
-                    restart_limit,
-                    now,
-                )?)?;
-            }
-            DurableAction::Signal {
-                task_id,
-                signal_name,
-                signal_key,
-                payload_json,
-            } => {
-                let payload: Value = serde_json::from_str(&payload_json)
-                    .map_err(|e| TeamLoomError::InvalidInput(e.to_string()))?;
-                let (out, task) = store.deliver_durable_signal(
-                    &task_id,
-                    &signal_name,
-                    &signal_key,
-                    &payload,
-                    now,
-                )?;
-                print_json(
-                    &json!({ "outcome": format!("{out:?}"), "payload": payload, "task": task }),
-                )?;
-            }
-        },
         Commands::WorkflowCheck { path } => {
             let raw = fs::read_to_string(&path)?;
             let policy = WorkflowPolicy::parse(&raw)?;
-            print_json(&policy)?;
+            return print_json(&policy);
         }
-        Commands::DynamicTeamwork { plan_file } => {
-            let raw = fs::read_to_string(&plan_file)?;
-            let plan: DynamicTeamworkPlan = serde_json::from_str(&raw)
-                .map_err(|e| TeamLoomError::InvalidInput(e.to_string()))?;
-            let (msgs, task) = dynamic_teamwork(&store, &plan, now)?;
-            print_json(&json!({
-                "dispatched_msg_ids": msgs,
-                "parked_task": task,
-            }))?;
+        Commands::Swarm {
+            action:
+                SwarmAction::LaunchCmd {
+                    team,
+                    host,
+                    client,
+                    worktree,
+                    session_id,
+                    allow_permission_bypass,
+                },
+        } => {
+            let spec = DaemonLaunchSpec {
+                team_name: team,
+                host_name: host,
+                transport: HostTransport::Local,
+                multiplexer: MultiplexerKind::Tern,
+                client: ClientKind::parse(&client)?,
+                worktree_dir: worktree,
+                session_id,
+                cloud_env: None,
+            };
+            let cmd = build_cli_launch_command_with_policy(&spec, allow_permission_bypass)?;
+            return print_json(&json!({ "launch_command": cmd }));
+        }
+        other_cmd => {
+            let backend = if let Some(base_url) = cli.url {
+                TransportBackend::Remote(base_url)
+            } else {
+                if !cli.db.exists() && cli.operator_token.is_none() {
+                    return Err(TeamLoomError::InvalidInput(format!(
+                        "TEAMLOOM_URL is unset and local database '{}' does not exist",
+                        cli.db.display()
+                    )));
+                }
+                let store = Arc::new(TeamLoomStore::open(
+                    &cli.db,
+                    &cli.shared_dir,
+                    cli.operator_token.as_deref(),
+                )?);
+                TransportBackend::InProcess(teamloom_server::build_router(store))
+            };
+            let resp = dispatch_via_service(&backend, bearer.as_deref(), other_cmd).await?;
+            print_json(&resp)?;
         }
     }
     Ok(())
 }
 
-async fn run_remote(
-    base_url: &str,
+async fn dispatch_via_service(
+    backend: &TransportBackend,
     token: Option<&str>,
     command: Commands,
-) -> Result<(), TeamLoomError> {
-    let resp = match command {
-        Commands::Server { .. } => {
-            return Err(TeamLoomError::InvalidInput(
-                "`teamloom server` cannot run with `--url` client mode".to_string(),
-            ));
-        }
-        Commands::Status => http_call(base_url, "GET", "/api/status", token, None).await?,
+) -> Result<Value, TeamLoomError> {
+    match command {
+        Commands::Server { .. } | Commands::WorkflowCheck { .. } => unreachable!(),
+        Commands::Status => backend.call("GET", "/api/status", token, None).await,
         Commands::Events { since, limit } => {
             let path = format!("/api/events?since={since}&limit={limit}");
-            http_call(base_url, "GET", &path, token, None).await?
+            backend.call("GET", &path, token, None).await
         }
         Commands::Board { action } => match action {
             BoardAction::Pair => {
-                http_call(base_url, "POST", "/api/board/pair", None, Some(&json!({}))).await?
+                backend
+                    .call("POST", "/api/board/pair", None, Some(&json!({})))
+                    .await
             }
             BoardAction::Approve { code } => {
-                http_call(
-                    base_url,
-                    "POST",
-                    "/api/board/approve",
-                    token,
-                    Some(&json!({ "code_12hex": code })),
-                )
-                .await?
+                backend
+                    .call(
+                        "POST",
+                        "/api/board/approve",
+                        token,
+                        Some(&json!({ "code_12hex": code })),
+                    )
+                    .await
             }
         },
         Commands::Swarm { action } => match action {
-            SwarmAction::List => {
-                http_call(base_url, "GET", "/api/swarm/seats", token, None).await?
-            }
+            SwarmAction::LaunchCmd { .. } => unreachable!(),
+            SwarmAction::List => backend.call("GET", "/api/swarm/seats", token, None).await,
             SwarmAction::Upsert {
                 team,
                 role,
@@ -1003,25 +638,25 @@ async fn run_remote(
                 quota_until,
                 seat_token,
             } => {
-                http_call(
-                    base_url,
-                    "POST",
-                    "/api/swarm/seats",
-                    token,
-                    Some(&json!({
-                        "team_name": team,
-                        "role": role,
-                        "host": host,
-                        "client": client,
-                        "state": state,
-                        "session_id": session_id,
-                        "pane_id": pane_id,
-                        "worktree": worktree,
-                        "quota_until": quota_until,
-                        "seat_token": seat_token,
-                    })),
-                )
-                .await?
+                backend
+                    .call(
+                        "POST",
+                        "/api/swarm/seats",
+                        token,
+                        Some(&json!({
+                            "team_name": team,
+                            "role": role,
+                            "host": host,
+                            "client": client,
+                            "state": state,
+                            "session_id": session_id,
+                            "pane_id": pane_id,
+                            "worktree": worktree,
+                            "quota_until": quota_until,
+                            "seat_token": seat_token,
+                        })),
+                    )
+                    .await
             }
             SwarmAction::Handoff {
                 role,
@@ -1029,40 +664,19 @@ async fn run_remote(
                 to,
                 initiator,
             } => {
-                http_call(
-                    base_url,
-                    "POST",
-                    "/api/swarm/handoff",
-                    token,
-                    Some(&json!({
-                        "role": role,
-                        "initiator_team": initiator,
-                        "from_team": from,
-                        "to_team": to,
-                    })),
-                )
-                .await?
-            }
-            SwarmAction::LaunchCmd {
-                team,
-                host,
-                client,
-                worktree,
-                session_id,
-                allow_permission_bypass,
-            } => {
-                let spec = DaemonLaunchSpec {
-                    team_name: team,
-                    host_name: host,
-                    transport: HostTransport::Local,
-                    multiplexer: MultiplexerKind::Tern,
-                    client: ClientKind::parse(&client)?,
-                    worktree_dir: worktree,
-                    session_id,
-                    cloud_env: None,
-                };
-                let cmd = build_cli_launch_command_with_policy(&spec, allow_permission_bypass)?;
-                json!({ "launch_command": cmd })
+                backend
+                    .call(
+                        "POST",
+                        "/api/swarm/handoff",
+                        token,
+                        Some(&json!({
+                            "role": role,
+                            "initiator_team": initiator,
+                            "from_team": from,
+                            "to_team": to,
+                        })),
+                    )
+                    .await
             }
         },
         Commands::A2a { action } => match action {
@@ -1099,7 +713,9 @@ async fn run_remote(
                 };
                 let val = serde_json::to_value(req)
                     .map_err(|e| TeamLoomError::InvalidInput(e.to_string()))?;
-                http_call(base_url, "POST", "/api/a2a/send", token, Some(&val)).await?
+                backend
+                    .call("POST", "/api/a2a/send", token, Some(&val))
+                    .await
             }
             A2aAction::Inbox {
                 team,
@@ -1111,30 +727,30 @@ async fn run_remote(
                 if let Some(l) = lease_ms {
                     path.push_str(&format!("&lease_ms={l}"));
                 }
-                http_call(base_url, "GET", &path, token, None).await?
+                backend.call("GET", &path, token, None).await
             }
             A2aAction::Ack { msg_id, team } => {
-                http_call(
-                    base_url,
-                    "POST",
-                    "/api/a2a/ack",
-                    token,
-                    Some(&json!({ "msg_id": msg_id, "actor_team": team })),
-                )
-                .await?
+                backend
+                    .call(
+                        "POST",
+                        "/api/a2a/ack",
+                        token,
+                        Some(&json!({ "msg_id": msg_id, "actor_team": team })),
+                    )
+                    .await
             }
         },
         Commands::Workspace { action } => match action {
             WorkspaceAction::Put { rel_path, file } => {
                 let content_utf8 = fs::read_to_string(&file)?;
-                http_call(
-                    base_url,
-                    "POST",
-                    "/api/workspace/artifacts",
-                    token,
-                    Some(&json!({ "rel_path": rel_path, "content_utf8": content_utf8 })),
-                )
-                .await?
+                backend
+                    .call(
+                        "POST",
+                        "/api/workspace/artifacts",
+                        token,
+                        Some(&json!({ "rel_path": rel_path, "content_utf8": content_utf8 })),
+                    )
+                    .await
             }
             WorkspaceAction::Get {
                 rel_path,
@@ -1144,12 +760,14 @@ async fn run_remote(
                 if let Some(h) = expected_sha256 {
                     path.push_str(&format!("&expected_sha256={h}"));
                 }
-                http_call(base_url, "GET", &path, token, None).await?
+                backend.call("GET", &path, token, None).await
             }
         },
         Commands::Scrum { action } => match action {
             ScrumAction::List => {
-                http_call(base_url, "GET", "/api/scrum/circuits", token, None).await?
+                backend
+                    .call("GET", "/api/scrum/circuits", token, None)
+                    .await
             }
             ScrumAction::Register {
                 pr,
@@ -1160,10 +778,7 @@ async fn run_remote(
                 diff_file,
                 max_objections,
             } => {
-                let diff_text = match diff_file {
-                    Some(p) => fs::read_to_string(p)?,
-                    None => head_sha.clone(),
-                };
+                let diff_text = fs::read_to_string(diff_file)?;
                 let mut payload = json!({
                     "pr_number": pr,
                     "caller_team": caller_team,
@@ -1175,14 +790,9 @@ async fn run_remote(
                 if let Some(m) = max_objections {
                     payload["default_max_objections"] = json!(m);
                 }
-                http_call(
-                    base_url,
-                    "POST",
-                    "/api/scrum/circuits",
-                    token,
-                    Some(&payload),
-                )
-                .await?
+                backend
+                    .call("POST", "/api/scrum/circuits", token, Some(&payload))
+                    .await
             }
             ScrumAction::SyncHead {
                 pr,
@@ -1190,41 +800,38 @@ async fn run_remote(
                 base_sha,
                 diff_file,
             } => {
-                let diff_text = match diff_file {
-                    Some(p) => fs::read_to_string(p)?,
-                    None => head_sha.clone(),
-                };
-                http_call(
-                    base_url,
-                    "POST",
-                    "/api/scrum/sync-head",
-                    token,
-                    Some(&json!({
-                        "pr_number": pr,
-                        "new_head_sha": head_sha,
-                        "new_base_sha": base_sha,
-                        "diff_text": diff_text,
-                    })),
-                )
-                .await?
+                let diff_text = fs::read_to_string(diff_file)?;
+                backend
+                    .call(
+                        "POST",
+                        "/api/scrum/sync-head",
+                        token,
+                        Some(&json!({
+                            "pr_number": pr,
+                            "new_head_sha": head_sha,
+                            "new_base_sha": base_sha,
+                            "diff_text": diff_text,
+                        })),
+                    )
+                    .await
             }
             ScrumAction::Ci {
                 pr,
                 head_sha,
                 state,
             } => {
-                http_call(
-                    base_url,
-                    "POST",
-                    "/api/scrum/ci",
-                    token,
-                    Some(&json!({
-                        "pr_number": pr,
-                        "target_head_sha": head_sha,
-                        "ci_state": state,
-                    })),
-                )
-                .await?
+                backend
+                    .call(
+                        "POST",
+                        "/api/scrum/ci",
+                        token,
+                        Some(&json!({
+                            "pr_number": pr,
+                            "target_head_sha": head_sha,
+                            "ci_state": state,
+                        })),
+                    )
+                    .await
             }
             ScrumAction::Review {
                 pr,
@@ -1233,38 +840,38 @@ async fn run_remote(
                 patch_hash,
                 verdict,
             } => {
-                http_call(
-                    base_url,
-                    "POST",
-                    "/api/scrum/review",
-                    token,
-                    Some(&json!({
-                        "pr_number": pr,
-                        "is_delivery_gate": delivery,
-                        "reviewer_team": reviewer,
-                        "target_patch_hash": patch_hash,
-                        "verdict": verdict,
-                    })),
-                )
-                .await?
+                backend
+                    .call(
+                        "POST",
+                        "/api/scrum/review",
+                        token,
+                        Some(&json!({
+                            "pr_number": pr,
+                            "is_delivery_gate": delivery,
+                            "reviewer_team": reviewer,
+                            "target_patch_hash": patch_hash,
+                            "verdict": verdict,
+                        })),
+                    )
+                    .await
             }
             ScrumAction::JudgeGrant {
                 pr,
                 caller_team,
                 rationale,
             } => {
-                http_call(
-                    base_url,
-                    "POST",
-                    "/api/scrum/judge-grant",
-                    token,
-                    Some(&json!({
-                        "pr_number": pr,
-                        "caller_team": caller_team,
-                        "rationale_en": rationale,
-                    })),
-                )
-                .await?
+                backend
+                    .call(
+                        "POST",
+                        "/api/scrum/judge-grant",
+                        token,
+                        Some(&json!({
+                            "pr_number": pr,
+                            "caller_team": caller_team,
+                            "rationale_en": rationale,
+                        })),
+                    )
+                    .await
             }
             ScrumAction::JudgeAcceptResiduals {
                 pr,
@@ -1272,52 +879,52 @@ async fn run_remote(
                 patch_hash,
                 rationale,
             } => {
-                http_call(
-                    base_url,
-                    "POST",
-                    "/api/scrum/judge-accept-residuals",
-                    token,
-                    Some(&json!({
-                        "pr_number": pr,
-                        "caller_team": caller_team,
-                        "target_patch_hash": patch_hash,
-                        "rationale_en": rationale,
-                    })),
-                )
-                .await?
+                backend
+                    .call(
+                        "POST",
+                        "/api/scrum/judge-accept-residuals",
+                        token,
+                        Some(&json!({
+                            "pr_number": pr,
+                            "caller_team": caller_team,
+                            "target_patch_hash": patch_hash,
+                            "rationale_en": rationale,
+                        })),
+                    )
+                    .await
             }
             ScrumAction::MergePermit { pr, requester_team } => {
-                http_call(
-                    base_url,
-                    "POST",
-                    "/api/scrum/merge-permit",
-                    token,
-                    Some(&json!({
-                        "pr_number": pr,
-                        "requester_team": requester_team,
-                    })),
-                )
-                .await?
+                backend
+                    .call(
+                        "POST",
+                        "/api/scrum/merge-permit",
+                        token,
+                        Some(&json!({
+                            "pr_number": pr,
+                            "requester_team": requester_team,
+                        })),
+                    )
+                    .await
             }
             ScrumAction::ObserveMerge {
                 pr,
                 head_sha,
                 merge_sha,
             } => {
-                http_call(
-                    base_url,
-                    "POST",
-                    "/api/scrum/observe-merge",
-                    token,
-                    Some(&json!({
-                        "pr_number": pr,
-                        "merged_head_sha": head_sha,
-                        "merge_commit_sha": merge_sha,
-                    })),
-                )
-                .await?
+                backend
+                    .call(
+                        "POST",
+                        "/api/scrum/observe-merge",
+                        token,
+                        Some(&json!({
+                            "pr_number": pr,
+                            "merged_head_sha": head_sha,
+                            "merge_commit_sha": merge_sha,
+                        })),
+                    )
+                    .await
             }
-            ScrumAction::Laws => http_call(base_url, "GET", "/api/scrum/laws", token, None).await?,
+            ScrumAction::Laws => backend.call("GET", "/api/scrum/laws", token, None).await,
             ScrumAction::RatifyLaw {
                 law_id,
                 version,
@@ -1326,36 +933,38 @@ async fn run_remote(
                 header_team,
                 pair_team,
             } => {
-                http_call(
-                    base_url,
-                    "POST",
-                    "/api/scrum/laws",
-                    token,
-                    Some(&json!({
-                        "law_id": law_id,
-                        "version": version,
-                        "title": title,
-                        "body_en": body_en,
-                        "header_team": header_team,
-                        "pair_team": pair_team,
-                    })),
-                )
-                .await?
+                backend
+                    .call(
+                        "POST",
+                        "/api/scrum/laws",
+                        token,
+                        Some(&json!({
+                            "law_id": law_id,
+                            "version": version,
+                            "title": title,
+                            "body_en": body_en,
+                            "header_team": header_team,
+                            "pair_team": pair_team,
+                        })),
+                    )
+                    .await
             }
             ScrumAction::Cycle { scope, pm_header } => {
-                http_call(
-                    base_url,
-                    "POST",
-                    "/api/scrum/cycle",
-                    token,
-                    Some(&json!({ "scope": scope, "pm_header": pm_header })),
-                )
-                .await?
+                backend
+                    .call(
+                        "POST",
+                        "/api/scrum/cycle",
+                        token,
+                        Some(&json!({ "scope": scope, "pm_header": pm_header })),
+                    )
+                    .await
             }
         },
         Commands::Kanban { action } => match action {
             KanbanAction::List => {
-                http_call(base_url, "GET", "/api/kanban/sprints", token, None).await?
+                backend
+                    .call("GET", "/api/kanban/sprints", token, None)
+                    .await
             }
             KanbanAction::UpsertCard {
                 scope,
@@ -1373,7 +982,7 @@ async fn run_remote(
             } => {
                 let card = KanbanCard {
                     card_id,
-                    title,
+                    title: title.unwrap_or_default(),
                     state: parse_kanban_state(&state)?,
                     owner_team: owner,
                     pr_number: pr,
@@ -1383,19 +992,19 @@ async fn run_remote(
                     blocker,
                     done_at_ms: None,
                 };
-                http_call(
-                    base_url,
-                    "POST",
-                    "/api/kanban/apply",
-                    token,
-                    Some(&json!({
-                        "scope": scope,
-                        "expected_version": expected_version,
-                        "cards": [card],
-                        "actor": actor,
-                    })),
-                )
-                .await?
+                backend
+                    .call(
+                        "POST",
+                        "/api/kanban/apply",
+                        token,
+                        Some(&json!({
+                            "scope": scope,
+                            "expected_version": expected_version,
+                            "cards": [card],
+                            "actor": actor,
+                        })),
+                    )
+                    .await
             }
             KanbanAction::ApplyBatch {
                 scope,
@@ -1406,83 +1015,87 @@ async fn run_remote(
                 let cards: Vec<KanbanCard> =
                     serde_json::from_str(&fs::read_to_string(&cards_file)?)
                         .map_err(|e| TeamLoomError::InvalidInput(e.to_string()))?;
-                http_call(
-                    base_url,
-                    "POST",
-                    "/api/kanban/apply",
-                    token,
-                    Some(&json!({
-                        "scope": scope,
-                        "expected_version": expected_version,
-                        "cards": cards,
-                        "actor": actor,
-                    })),
-                )
-                .await?
+                backend
+                    .call(
+                        "POST",
+                        "/api/kanban/apply",
+                        token,
+                        Some(&json!({
+                            "scope": scope,
+                            "expected_version": expected_version,
+                            "cards": cards,
+                            "actor": actor,
+                        })),
+                    )
+                    .await
             }
         },
         Commands::Symphony { action } => match action {
             SymphonyAction::UpsertPool { file } => {
                 let v: Value = serde_json::from_str(&fs::read_to_string(&file)?)
                     .map_err(|e| TeamLoomError::InvalidInput(e.to_string()))?;
-                http_call(base_url, "POST", "/api/symphony/pools", token, Some(&v)).await?
+                backend
+                    .call("POST", "/api/symphony/pools", token, Some(&v))
+                    .await
             }
             SymphonyAction::UpsertIssue { file } => {
                 let v: Value = serde_json::from_str(&fs::read_to_string(&file)?)
                     .map_err(|e| TeamLoomError::InvalidInput(e.to_string()))?;
-                http_call(base_url, "POST", "/api/symphony/issues", token, Some(&v)).await?
+                backend
+                    .call("POST", "/api/symphony/issues", token, Some(&v))
+                    .await
             }
             SymphonyAction::Claim {
                 issue_id,
                 holder_team,
                 lease_ms,
             } => {
-                http_call(
-                    base_url,
-                    "POST",
-                    "/api/symphony/claim",
-                    token,
-                    Some(&json!({
-                        "issue_id": issue_id,
-                        "holder_team": holder_team,
-                        "lease_ms": lease_ms,
-                    })),
-                )
-                .await?
+                backend
+                    .call(
+                        "POST",
+                        "/api/symphony/claim",
+                        token,
+                        Some(&json!({
+                            "issue_id": issue_id,
+                            "holder_team": holder_team,
+                            "lease_ms": lease_ms,
+                        })),
+                    )
+                    .await
             }
             SymphonyAction::CompletePhase {
                 issue_id,
                 expected_version,
             } => {
-                http_call(
-                    base_url,
-                    "POST",
-                    "/api/symphony/complete-phase",
-                    token,
-                    Some(&json!({
-                        "issue_id": issue_id,
-                        "expected_version": expected_version,
-                    })),
-                )
-                .await?
+                backend
+                    .call(
+                        "POST",
+                        "/api/symphony/complete-phase",
+                        token,
+                        Some(&json!({
+                            "issue_id": issue_id,
+                            "expected_version": expected_version,
+                        })),
+                    )
+                    .await
             }
             SymphonyAction::Accept {
                 issue_id,
                 expected_version,
                 reviewer_team,
             } => {
-                http_call(
-                    base_url,
-                    "POST",
-                    "/api/symphony/accept",
-                    token,
-                    Some(&json!({
-                        "issue_id": issue_id,
-                        "expected_version": expected_version,
-                        "reviewer_team": reviewer_team,
-                    })),
-                )
-                .await?
+                backend
+                    .call(
+                        "POST",
+                        "/api/symphony/accept",
+                        token,
+                        Some(&json!({
+                            "issue_id": issue_id,
+                            "expected_version": expected_version,
+                            "reviewer_team": reviewer_team,
+                        })),
+                    )
+                    .await
             }
         },
         Commands::Durable { action } => match action {
@@ -1491,18 +1104,18 @@ async fn run_remote(
                 owner_team,
                 restart_limit,
             } => {
-                http_call(
-                    base_url,
-                    "POST",
-                    "/api/durable/tasks",
-                    token,
-                    Some(&json!({
-                        "task_id": task_id,
-                        "owner_team": owner_team,
-                        "restart_limit": restart_limit,
-                    })),
-                )
-                .await?
+                backend
+                    .call(
+                        "POST",
+                        "/api/durable/tasks",
+                        token,
+                        Some(&json!({
+                            "task_id": task_id,
+                            "owner_team": owner_team,
+                            "restart_limit": restart_limit,
+                        })),
+                    )
+                    .await
             }
             DurableAction::Signal {
                 task_id,
@@ -1512,42 +1125,79 @@ async fn run_remote(
             } => {
                 let payload: Value = serde_json::from_str(&payload_json)
                     .map_err(|e| TeamLoomError::InvalidInput(e.to_string()))?;
-                http_call(
-                    base_url,
-                    "POST",
-                    "/api/durable/signal",
-                    token,
-                    Some(&json!({
-                        "task_id": task_id,
-                        "signal_name": signal_name,
-                        "signal_key": signal_key,
-                        "payload": payload,
-                    })),
-                )
-                .await?
+                backend
+                    .call(
+                        "POST",
+                        "/api/durable/signal",
+                        token,
+                        Some(&json!({
+                            "task_id": task_id,
+                            "signal_name": signal_name,
+                            "signal_key": signal_key,
+                            "payload": payload,
+                        })),
+                    )
+                    .await
             }
         },
-        Commands::WorkflowCheck { path } => {
-            let raw = fs::read_to_string(&path)?;
-            let policy = WorkflowPolicy::parse(&raw)?;
-            serde_json::to_value(policy).map_err(|e| TeamLoomError::InvalidInput(e.to_string()))?
-        }
         Commands::DynamicTeamwork { plan_file } => {
             let v: Value = serde_json::from_str(&fs::read_to_string(&plan_file)?)
                 .map_err(|e| TeamLoomError::InvalidInput(e.to_string()))?;
-            http_call(
-                base_url,
-                "POST",
-                "/api/durable/dynamic-teamwork",
-                token,
-                Some(&v),
-            )
-            .await?
+            backend
+                .call("POST", "/api/durable/dynamic-teamwork", token, Some(&v))
+                .await
         }
+    }
+}
+
+async fn in_process_call(
+    app: &Router,
+    method: &str,
+    path_and_query: &str,
+    bearer: Option<&str>,
+    body: Option<&Value>,
+) -> Result<Value, TeamLoomError> {
+    let m: Method = method
+        .parse()
+        .map_err(|e: axum::http::method::InvalidMethod| {
+            TeamLoomError::InvalidInput(e.to_string())
+        })?;
+    let mut builder = Request::builder().method(m).uri(path_and_query);
+    if let Some(tok) = bearer {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {}", tok.trim()));
+    }
+    let req = if let Some(v) = body {
+        let vec = serde_json::to_vec(v).map_err(|e| TeamLoomError::InvalidInput(e.to_string()))?;
+        builder
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(vec))
+            .map_err(|e| TeamLoomError::InvalidInput(e.to_string()))?
+    } else {
+        builder
+            .body(Body::empty())
+            .map_err(|e| TeamLoomError::InvalidInput(e.to_string()))?
     };
-    print_json(&resp)?;
-    let _ = WaitPolicy::Any;
-    Ok(())
+    let Ok(resp) = app.clone().oneshot(req).await;
+    let status_code = resp.status().as_u16();
+    let bytes = to_bytes(resp.into_body(), 16 * 1024 * 1024)
+        .await
+        .map_err(|e| TeamLoomError::InvalidInput(e.to_string()))?;
+    let parsed: Value = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&bytes).to_string() }));
+    if status_code >= 400 {
+        let msg = parsed
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("request failed")
+            .to_string();
+        return Err(match status_code {
+            401 => TeamLoomError::Unauthorized(msg),
+            403 => TeamLoomError::Forbidden(msg),
+            404 => TeamLoomError::NotFound(msg),
+            _ => TeamLoomError::InvalidInput(format!("HTTP {status_code}: {msg}")),
+        });
+    }
+    Ok(parsed)
 }
 
 async fn http_call(
@@ -1619,21 +1269,34 @@ async fn http_call(
             .contains("transfer-encoding: chunked")
     });
 
+    let content_len: Option<usize> = hdr_str.lines().find_map(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower
+            .strip_prefix("content-length:")
+            .and_then(|v| v.trim().parse::<usize>().ok())
+    });
+
     let payload_slice = &raw[hdr_end + 4..];
     let decoded = if is_chunked {
         decode_chunked(payload_slice)
     } else {
         payload_slice.to_vec()
     };
+    if let Some(expected) = content_len {
+        if decoded.len() < expected {
+            return Err(TeamLoomError::Io(format!(
+                "truncated HTTP response: expected {expected} bytes, received {}",
+                decoded.len()
+            )));
+        }
+    }
 
-    let parsed: Value = serde_json::from_slice(&decoded)
-        .unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&decoded).to_string() }));
-
-    if status_code >= 400 {
-        let msg = parsed
+    if !(200..=299).contains(&status_code) {
+        let parsed_err: Value = serde_json::from_slice(&decoded).unwrap_or(Value::Null);
+        let msg = parsed_err
             .get("error")
             .and_then(Value::as_str)
-            .unwrap_or("remote HTTP request failed")
+            .unwrap_or("remote HTTP request returned non-2xx status")
             .to_string();
         return Err(match status_code {
             401 => TeamLoomError::Unauthorized(msg),
@@ -1642,6 +1305,10 @@ async fn http_call(
             _ => TeamLoomError::InvalidInput(format!("HTTP {status_code}: {msg}")),
         });
     }
+
+    let parsed: Value = serde_json::from_slice(&decoded).map_err(|e| {
+        TeamLoomError::InvalidInput(format!("invalid JSON body from teamloom server: {e}"))
+    })?;
     Ok(parsed)
 }
 

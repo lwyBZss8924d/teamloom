@@ -128,7 +128,7 @@ pub fn build_cli_launch_command_with_policy(
                 ""
             };
             let sid_flag = match &spec.session_id {
-                Some(sid) => format!(" --session-id {}", shell_single_quote(sid)),
+                Some(sid) => format!(" --resume {}", shell_single_quote(sid)),
                 None => String::new(),
             };
             format!(
@@ -145,7 +145,7 @@ pub fn build_cli_launch_command_with_policy(
                 ""
             };
             let conv_flag = match &spec.session_id {
-                Some(sid) => format!(" --conversation {}", shell_single_quote(sid)),
+                Some(sid) => format!(" --resume {}", shell_single_quote(sid)),
                 None => String::new(),
             };
             format!("{cd_prefix}agy --model gemini-4-carbon --effort high{perm}{conv_flag}")
@@ -157,7 +157,7 @@ pub fn build_cli_launch_command_with_policy(
                 ""
             };
             let resume_flag = match &spec.session_id {
-                Some(sid) => format!(" --conversation {}", shell_single_quote(sid)),
+                Some(sid) => format!(" --resume {}", shell_single_quote(sid)),
                 None => String::new(),
             };
             format!("{cd_prefix}codex --model gpt-6.3-astra --effort max{perm}{resume_flag}")
@@ -169,7 +169,7 @@ pub fn build_cli_launch_command_with_policy(
                 ""
             };
             let resume_flag = match &spec.session_id {
-                Some(sid) => format!(" --conversation {}", shell_single_quote(sid)),
+                Some(sid) => format!(" --resume {}", shell_single_quote(sid)),
                 None => String::new(),
             };
             format!("{cd_prefix}codex-test --model gpt-6.3-astra --effort max{perm}{resume_flag}")
@@ -239,7 +239,7 @@ impl RuntimeController {
         let capped = lines.clamp(1, 500);
         let remote_cmd = match multiplexer {
             MultiplexerKind::Tern => format!(
-                "tern capture {} --lines {}",
+                "tern capture {} | tail -n {}",
                 shell_single_quote(pane_id),
                 capped
             ),
@@ -258,11 +258,11 @@ impl RuntimeController {
         Ok(String::from_utf8_lossy(&out.stdout).to_string())
     }
 
-    /// Deliver a busy-safe single-line A2A wakeup notice into `pane_id` (`C13`, `C14`).
+    /// Deliver a busy-safe single-line A2A wakeup notice into `pane_id` (`O2`, `C13`, `C14`).
     ///
-    /// Returns `Ok(true)` only when the pane was verified idle (under Tern) and the notice was
-    /// injected cleanly; returns `Ok(false)` when busy or unreachable so the caller keeps
-    /// `wake_pending = true` for retry (`C13`)!
+    /// Inspects the captured screen before typing and refuses (`Ok(false)`) whenever the pane
+    /// displays an approval/confirmation dialog, is actively executing, or lacks an empty agent
+    /// input prompt (`❯` or `>`).
     pub fn inject_wake_notice(
         &self,
         transport: &HostTransport,
@@ -274,16 +274,24 @@ impl RuntimeController {
     ) -> Result<bool, TeamLoomError> {
         let notice = build_wake_notice(recipient_team, sender_team, msg_id)?;
         validate_identifier("pane_id", pane_id)?;
+        let screen = match self.capture_pane(transport, multiplexer, pane_id, 20) {
+            Ok(s) => s,
+            Err(_) => return Ok(false),
+        };
+        if !is_safe_empty_agent_prompt(&screen) {
+            return Ok(false);
+        }
         if multiplexer == MultiplexerKind::Tern
-            && !self.wait_pane_idle(transport, pane_id, 1_500, 3_000)?
+            && !self.wait_pane_idle(transport, pane_id, 500, 2_000)?
         {
             return Ok(false);
         }
         let remote_cmd = match multiplexer {
             MultiplexerKind::Tern => format!(
-                "tern send {} {} --enter",
+                "tern send {} text {} && tern send {} keys Enter",
                 shell_single_quote(pane_id),
-                shell_single_quote(&notice)
+                shell_single_quote(&notice),
+                shell_single_quote(pane_id)
             ),
             MultiplexerKind::Tmux => format!(
                 "tmux send-keys -t {} -l {} && tmux send-keys -t {} Enter",
@@ -314,4 +322,28 @@ impl RuntimeController {
             }
         }
     }
+}
+
+/// Verify that captured terminal lines show an idle empty agent prompt (`❯` or `>`) and NEVER
+/// an approval/confirmation dialog or active turn (`O2`).
+pub fn is_safe_empty_agent_prompt(captured: &str) -> bool {
+    let lower = captured.to_ascii_lowercase();
+    let dialog_markers = [
+        "allow this",
+        "1. yes",
+        "2. no",
+        "[y/n]",
+        "(y/n)",
+        "do you want to proceed",
+        "esc to interrupt",
+        "password:",
+        "passphrase:",
+    ];
+    if dialog_markers.iter().any(|m| lower.contains(m)) {
+        return false;
+    }
+    captured.lines().any(|line| {
+        let trimmed = line.trim_matches(|c: char| c.is_whitespace() || c == '\u{00a0}');
+        trimmed == "❯" || trimmed == ">"
+    })
 }

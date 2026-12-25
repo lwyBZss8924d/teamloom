@@ -41,3 +41,11 @@ If modifying [`plugins/tern-teamloom`](plugins/tern-teamloom) on a host with `te
 ## 3. Strict Public Open-Source Boundary
 
 `teamloom` is a standalone open-source repository. Never commit private project names, internal LAN IP addresses, workstation usernames/paths, session IDs, or secret manager URIs, personal access tokens, provider API keys, or PEM keys. `crates/teamloom-core/tests/hygiene_zero_leak.rs` enforces this automatically on every `cargo test-all` run.
+
+## 4. Pair-PM Anti-Meta-Governance Operating Rules (`LAW-05`)
+
+When `pm-header` and `pm-pair` co-manage a project with `teamloom`:
+
+1. **Max 1 Bilateral Exchange (`exchanges <= 1`)**: Plan/preflight consultations follow `Propose -> Single-Pass Amend/Sign -> Execute` (`teamloom_formal::pair_pact`). Never spawn multi-round adversarial workflows on plans, prose rulings, or governance meta-discussions.
+2. **15-Minute Single-Pass SLA & Product Priority**: `pm-pair` preflight checks must complete in a single pass within 15 minutes; product PR delivery (`PR -> dev`) never pauses for non-security internal harness enhancements (file those asynchronously as backlog cards).
+3. **Asymmetric Execution vs. Exception Adjudication**: `pm-header` dispatches lanes, merges PRs satisfying `LAW-02`, and flushes CAS Kanban cards without routine co-signature bottlenecks; `pm-pair` adjudicates tripped `LAW-01` circuits, performs 1-pass factual preflight checks, and resolves factual ties strictly by repository evidence (`git` / test exit codes) or defaults immediately to the smaller reversible diff.

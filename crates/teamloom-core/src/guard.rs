@@ -101,18 +101,27 @@ pub fn detect_secret_pattern(text: &str) -> Option<&'static str> {
         ("-----BEGIN ", "pem_key_header"),
         ("xoxb-", "slack_bot_token"),
     ];
+    let is_word_start =
+        |idx: usize| -> bool { idx == 0 || !text.as_bytes()[idx - 1].is_ascii_alphanumeric() };
     for (needle, label) in prefixes {
         if *needle == "-----BEGIN " {
             if text.contains("-----BEGIN ") && text.contains("PRIVATE KEY-----") {
                 return Some(label);
             }
-        } else if text.contains(needle) {
-            return Some(label);
+        } else {
+            for (idx, _) in text.match_indices(needle) {
+                if is_word_start(idx) {
+                    return Some(label);
+                }
+            }
         }
     }
 
-    // Generic `sk-<20+ alnum/dash/underscore>` token detector.
+    // Generic `sk-<20+ alnum/dash/underscore>` token detector (word-start only so `task-list...` is never rejected — `O6`).
     for (idx, _) in text.match_indices("sk-") {
+        if !is_word_start(idx) {
+            continue;
+        }
         let tail = &text[idx + 3..];
         let run = tail
             .bytes()
@@ -123,8 +132,11 @@ pub fn detect_secret_pattern(text: &str) -> Option<&'static str> {
         }
     }
 
-    // AWS access key ID (`AKIA` + 16 uppercase alphanumeric bytes).
+    // AWS access key ID (`AKIA` + 16 uppercase alphanumeric bytes, word-start only).
     for (idx, _) in text.match_indices("AKIA") {
+        if !is_word_start(idx) {
+            continue;
+        }
         let tail = &text[idx + 4..];
         let run = tail
             .bytes()

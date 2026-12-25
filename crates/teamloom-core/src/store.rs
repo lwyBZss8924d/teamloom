@@ -342,6 +342,7 @@ impl TeamLoomStore {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = FULL;
+             PRAGMA fullfsync = ON;
              PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 5000;",
         )?;
@@ -540,9 +541,20 @@ impl TeamLoomStore {
                 actor TEXT NOT NULL,
                 subject TEXT NOT NULL,
                 detail_json TEXT NOT NULL,
-                created_ms INTEGER NOT NULL
+                created_ms INTEGER NOT NULL,
+                prev_hash TEXT NOT NULL DEFAULT '',
+                event_hash TEXT NOT NULL DEFAULT ''
             );",
         )?;
+        let _ = conn.execute(
+            "ALTER TABLE audit_events ADD COLUMN prev_hash TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE audit_events ADD COLUMN event_hash TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        Self::verify_audit_hash_chain_tx(&conn)?;
 
         let op_hash = operator_token
             .filter(|t| !t.is_empty())
@@ -566,6 +578,44 @@ impl TeamLoomStore {
         Ok(())
     }
 
+    fn verify_audit_hash_chain_tx(conn: &Connection) -> Result<(), TeamLoomError> {
+        let mut stmt = conn.prepare(
+            "SELECT category, actor, subject, detail_json, created_ms, prev_hash, event_hash
+             FROM audit_events ORDER BY event_seq ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let cat: String = r.get(0)?;
+            let act: String = r.get(1)?;
+            let sub: String = r.get(2)?;
+            let det: String = r.get(3)?;
+            let ms: i64 = r.get(4)?;
+            let prev: String = r.get(5)?;
+            let eh: String = r.get(6)?;
+            Ok((cat, act, sub, det, ms, prev, eh))
+        })?;
+        let mut expected_prev = String::new();
+        for row in rows {
+            let (cat, act, sub, det, ms, prev, eh) = row?;
+            if eh.is_empty() && expected_prev.is_empty() {
+                // Legacy pre-chain rows before migration.
+                continue;
+            }
+            if prev != expected_prev {
+                return Err(TeamLoomError::Conflict(
+                    "tampered audit_events history detected: broken prev_hash link".to_string(),
+                ));
+            }
+            let calc = sha256_hex(format!("{prev}\n{cat}\n{act}\n{sub}\n{det}\n{ms}").as_bytes());
+            if eh != calc {
+                return Err(TeamLoomError::Conflict(
+                    "tampered audit_events history detected: event_hash mismatch".to_string(),
+                ));
+            }
+            expected_prev = eh;
+        }
+        Ok(())
+    }
+
     fn append_audit_tx(
         conn: &Connection,
         category: &str,
@@ -574,15 +624,30 @@ impl TeamLoomStore {
         detail: serde_json::Value,
         now_ms: u64,
     ) -> Result<(), TeamLoomError> {
+        let prev_hash: String = conn
+            .query_row(
+                "SELECT event_hash FROM audit_events ORDER BY event_seq DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or_default();
+        let det_str = serde_json::to_string(&detail).unwrap_or_else(|_| "{}".to_string());
+        let ms_i = i64::try_from(now_ms).unwrap_or(i64::MAX);
+        let event_hash = sha256_hex(
+            format!("{prev_hash}\n{category}\n{actor}\n{subject}\n{det_str}\n{ms_i}").as_bytes(),
+        );
         conn.execute(
-            "INSERT INTO audit_events (category, actor, subject, detail_json, created_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO audit_events (category, actor, subject, detail_json, created_ms, prev_hash, event_hash)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 category,
                 actor,
                 subject,
-                serde_json::to_string(&detail).unwrap_or_else(|_| "{}".to_string()),
-                i64::try_from(now_ms).unwrap_or(i64::MAX),
+                det_str,
+                ms_i,
+                prev_hash,
+                event_hash,
             ],
         )?;
         Ok(())
@@ -710,17 +775,33 @@ impl TeamLoomStore {
                 Ok(u64::try_from(v).unwrap_or(1))
             })?;
 
-        let existing_num: Option<(u32, u64)> = tx
+        let existing_row: Option<(u32, u64, Option<i64>, i32, String)> = tx
             .query_row(
-                "SELECT team_num, epoch FROM teams WHERE team_name = ?1",
+                "SELECT team_num, epoch, quota_until_ms, quota_parse_failed, state FROM teams WHERE team_name = ?1",
                 params![team_name],
                 |r| {
                     let n: u32 = r.get(0)?;
                     let e: i64 = r.get(1)?;
-                    Ok((n, u64::try_from(e).unwrap_or(1)))
+                    let qm: Option<i64> = r.get(2)?;
+                    let qf: i32 = r.get(3)?;
+                    let st_s: String = r.get(4)?;
+                    Ok((n, u64::try_from(e).unwrap_or(1), qm, qf, st_s))
                 },
             )
             .optional()?;
+
+        let existing_num = existing_row.as_ref().map(|(n, e, _, _, _)| (*n, *e));
+        let (eff_q_ms, eff_q_fail) = if quota_until_iso_or_ms.is_some() {
+            (quota_until_ms, quota_parse_failed)
+        } else if let Some((_, _, old_qm, old_qf, ref old_st)) = existing_row {
+            if old_st == format_seat_state(state) {
+                (old_qm.and_then(|v| u64::try_from(v).ok()), old_qf != 0)
+            } else {
+                (None, false)
+            }
+        } else {
+            (quota_until_ms, quota_parse_failed)
+        };
 
         let provisional_num = existing_num.map_or(u32::MAX - 1, |(n, _)| n);
         let eff_epoch =
@@ -728,7 +809,7 @@ impl TeamLoomStore {
 
         let active_header = Self::active_role_holder_tx(&tx, "pm-header", now_ms)?;
         let active_pair = Self::active_role_holder_tx(&tx, "pm-pair", now_ms)?;
-        let eff_state = effective_seat_state(state, quota_until_ms, quota_parse_failed, now_ms);
+        let eff_state = effective_seat_state(state, eff_q_ms, eff_q_fail, now_ms);
         let candidate_active = !matches!(eff_state, SeatState::Paused | SeatState::Retired);
 
         validate_seat_upsert(
@@ -763,8 +844,8 @@ impl TeamLoomStore {
                     pane_id,
                     worktree,
                     format_seat_state(state),
-                    quota_until_ms.and_then(|v| i64::try_from(v).ok()),
-                    i32::from(quota_parse_failed),
+                    eff_q_ms.and_then(|v| i64::try_from(v).ok()),
+                    i32::from(eff_q_fail),
                     i64::try_from(eff_epoch).unwrap_or(i64::MAX),
                     token_hash,
                     i64::try_from(now_ms).unwrap_or(i64::MAX),
@@ -920,6 +1001,9 @@ impl TeamLoomStore {
                 to_snap.team_id,
             ],
         )?;
+
+        // T6: Pending law signatures lapse whenever either PM seat changes hands!
+        tx.execute("DELETE FROM pending_law_consents", [])?;
 
         Self::append_audit_tx(
             &tx,
@@ -2299,6 +2383,12 @@ impl TeamLoomStore {
         Ok(rec)
     }
 
+    /// Load an existing durable task record by `task_id`.
+    pub fn get_durable_task(&self, task_id: &str) -> Result<DurableTaskRecord, TeamLoomError> {
+        let conn = self.lock_conn()?;
+        Self::load_durable_task_tx(&conn, task_id)
+    }
+
     /// Check whether every `(signal_name, signal_key)` for `task_id` has already been consumed (`T10` restart replay).
     pub fn are_signals_consumed(
         &self,
@@ -2739,9 +2829,48 @@ impl TeamLoomStore {
             .optional()?
             .flatten();
 
-        let result =
-            apply_kanban_mutation(existing.as_ref(), scope, expected_version, cards, now_ms)
-                .map_err(TeamLoomError::KanbanViolation)?;
+        let mut merged_cards = cards;
+        if let Some(ref prev_sprint) = existing {
+            for c in &mut merged_cards {
+                if let Some(prev_c) = prev_sprint.cards.get(&c.card_id) {
+                    if c.title.is_empty() {
+                        c.title = prev_c.title.clone();
+                    }
+                    if c.owner_team.is_none() {
+                        c.owner_team = prev_c.owner_team.clone();
+                    }
+                    if c.pr_number.is_none() {
+                        c.pr_number = prev_c.pr_number;
+                    }
+                    if c.points.is_none() {
+                        c.points = prev_c.points;
+                    }
+                    if c.result_summary.is_none() {
+                        c.result_summary = prev_c.result_summary.clone();
+                    }
+                    if c.evidence_ref.is_none() {
+                        c.evidence_ref = prev_c.evidence_ref.clone();
+                    }
+                }
+            }
+        }
+        for c in &merged_cards {
+            if c.title.trim().is_empty() {
+                return Err(TeamLoomError::InvalidInput(format!(
+                    "card '{}' requires a non-empty title",
+                    c.card_id
+                )));
+            }
+        }
+
+        let result = apply_kanban_mutation(
+            existing.as_ref(),
+            scope,
+            expected_version,
+            merged_cards,
+            now_ms,
+        )
+        .map_err(TeamLoomError::KanbanViolation)?;
 
         tx.execute(
             "INSERT INTO kanban_sprints (scope, version, sprint_json, updated_ms)
@@ -2834,6 +2963,12 @@ impl TeamLoomStore {
             ],
         )?;
         Ok(())
+    }
+
+    /// Load an existing Symphony work item by `issue_id`.
+    pub fn get_symphony_issue(&self, issue_id: &str) -> Result<SymphonyWorkItem, TeamLoomError> {
+        let conn = self.lock_conn()?;
+        Self::load_symphony_issue_tx(&conn, issue_id)
     }
 
     /// Claim an eligible Symphony issue into `Active` with a fenced lease (`check_dispatch_eligibility`).
