@@ -10,6 +10,7 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
+use teamloom_core::sdk::{pm_scrum, DynamicTeamworkPlan};
 use teamloom_core::store::{
     now_epoch_ms, parse_actor_role, AuthenticatedCaller, SendA2aRequest, TeamLoomStore,
 };
@@ -63,11 +64,19 @@ pub fn build_router(store: Arc<TeamLoomStore>) -> Router {
         .route("/api/scrum/merge-permit", post(handle_merge_permit))
         .route("/api/scrum/observe-merge", post(handle_observe_merge))
         .route("/api/scrum/abandon", post(handle_abandon))
-        .route("/api/scrum/laws", post(handle_ratify_law))
+        .route("/api/scrum/cycle", post(handle_scrum_cycle))
+        .route(
+            "/api/scrum/laws",
+            get(handle_list_laws).post(handle_ratify_law),
+        )
         .route("/api/durable/tasks", post(handle_create_durable))
         .route("/api/durable/park", post(handle_park_durable))
         .route("/api/durable/signal", post(handle_signal_durable))
         .route("/api/durable/restart", post(handle_restart_durable))
+        .route(
+            "/api/durable/dynamic-teamwork",
+            post(handle_dynamic_teamwork),
+        )
         .route("/api/kanban/sprints", get(handle_list_kanban))
         .route("/api/kanban/apply", post(handle_apply_kanban))
         .route("/api/symphony/pools", post(handle_upsert_pool))
@@ -125,6 +134,16 @@ fn require_bearer(state: &AppState, headers: &HeaderMap) -> Result<Authenticated
     Ok(state.store.authenticate_token(tok.trim())?)
 }
 
+fn require_operator(caller: &AuthenticatedCaller, action: &str) -> Result<(), ApiError> {
+    if !caller.is_operator {
+        return Err(TeamLoomError::Forbidden(format!(
+            "only operator credential may perform '{action}'"
+        ))
+        .into());
+    }
+    Ok(())
+}
+
 fn enforce_actor_matches_caller(
     state: &AppState,
     caller: &AuthenticatedCaller,
@@ -153,7 +172,9 @@ fn enforce_actor_matches_caller(
 }
 
 async fn handle_health() -> impl IntoResponse {
-    Json(serde_json::json!({ "ok": true, "service": "teamloom" }))
+    Json(
+        serde_json::json!({ "ok": true, "service": "teamloom", "version": env!("CARGO_PKG_VERSION") }),
+    )
 }
 
 async fn handle_status(
@@ -204,22 +225,23 @@ async fn handle_upsert_seat(
     Json(req): Json<UpsertSeatReq>,
 ) -> Result<impl IntoResponse, ApiError> {
     let caller = require_bearer(&state, &headers)?;
-    if !caller.is_operator
-        && caller.bound_role != Some(teamloom_formal::circuit::ActorRole::PmHeader)
-        && caller.bound_team_name.as_deref() != Some(req.team_name.as_str())
-    {
-        return Err(TeamLoomError::Forbidden(
-            "only operator, pm-header, or the seat itself can update a seat".to_string(),
-        )
-        .into());
-    }
-    if !caller.is_operator
-        && caller.bound_role != Some(teamloom_formal::circuit::ActorRole::PmHeader)
-    {
+    if !caller.is_operator {
+        if caller.bound_team_name.as_deref() != Some(req.team_name.as_str()) {
+            return Err(TeamLoomError::Forbidden(
+                "only operator may create seats or modify another seat".to_string(),
+            )
+            .into());
+        }
+        if req.seat_token.is_some() {
+            return Err(TeamLoomError::Forbidden(
+                "only operator may assign or rotate seat credentials".to_string(),
+            )
+            .into());
+        }
         let requested_role = parse_actor_role(&req.role)?;
         if Some(requested_role) != caller.bound_role {
             return Err(TeamLoomError::Forbidden(
-                "non-PM seat cannot self-escalate its role".to_string(),
+                "seat cannot modify its own assigned role".to_string(),
             )
             .into());
         }
@@ -313,16 +335,19 @@ async fn handle_a2a_inbox(
     Query(q): Query<InboxQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
     let caller = require_bearer(&state, &headers)?;
-    if !caller.is_operator
+    let is_own_inbox = caller.bound_team_name.as_deref() == Some(q.team.as_str());
+    if !is_own_inbox
+        && !caller.is_operator
         && caller.bound_role != Some(teamloom_formal::circuit::ActorRole::PmHeader)
         && caller.bound_role != Some(teamloom_formal::circuit::ActorRole::PmPair)
     {
         enforce_actor_matches_caller(&state, &caller, Some(&q.team))?;
     }
+    let effective_lease = if is_own_inbox { q.lease_ms } else { None };
     let msgs = state.store.pull_inbox(
         &q.team,
         q.unread.unwrap_or(false),
-        q.lease_ms,
+        effective_lease,
         q.limit.unwrap_or(50),
         now_epoch_ms(),
     )?;
@@ -410,6 +435,25 @@ async fn handle_register_circuit(
 ) -> Result<impl IntoResponse, ApiError> {
     let caller = require_bearer(&state, &headers)?;
     enforce_actor_matches_caller(&state, &caller, req.caller_team.as_deref())?;
+    if !caller.is_operator
+        && (req.default_max_objections.is_some()
+            || req.max_judge_grants.is_some()
+            || req.initial_objections.unwrap_or(0) > 0)
+    {
+        return Err(TeamLoomError::Forbidden(
+            "non-operator caller cannot override default circuit objection or judge grant limits"
+                .to_string(),
+        )
+        .into());
+    }
+    let def_max_obj = req.default_max_objections.unwrap_or(2);
+    let max_grants = req.max_judge_grants.unwrap_or(2);
+    if def_max_obj > 10 || max_grants > 10 || req.requested_max_objections.unwrap_or(0) > 10 {
+        return Err(TeamLoomError::InvalidInput(
+            "circuit objection and judge grant ceilings cannot exceed 10".to_string(),
+        )
+        .into());
+    }
     let rec = state.store.register_pr_circuit(
         req.pr_number,
         req.caller_team.as_deref(),
@@ -419,9 +463,9 @@ async fn handle_register_circuit(
         &req.base_sha,
         req.diff_text.as_bytes(),
         req.initial_objections.unwrap_or(0),
-        req.default_max_objections.unwrap_or(2),
+        def_max_obj,
         req.requested_max_objections,
-        req.max_judge_grants.unwrap_or(2),
+        max_grants,
         now_epoch_ms(),
     )?;
     Ok(Json(rec))
@@ -449,7 +493,8 @@ async fn handle_sync_head(
     headers: HeaderMap,
     Json(req): Json<SyncHeadReq>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _caller = require_bearer(&state, &headers)?;
+    let caller = require_bearer(&state, &headers)?;
+    require_operator(&caller, "sync-head")?;
     let rec = state.store.sync_pr_head(
         req.pr_number,
         &req.new_head_sha,
@@ -472,7 +517,8 @@ async fn handle_record_ci(
     headers: HeaderMap,
     Json(req): Json<RecordCiReq>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _caller = require_bearer(&state, &headers)?;
+    let caller = require_bearer(&state, &headers)?;
+    require_operator(&caller, "record-ci")?;
     let rec = state.store.record_pr_ci(
         req.pr_number,
         &req.target_head_sha,
@@ -593,7 +639,8 @@ async fn handle_observe_merge(
     headers: HeaderMap,
     Json(req): Json<ObserveMergeReq>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _caller = require_bearer(&state, &headers)?;
+    let caller = require_bearer(&state, &headers)?;
+    require_operator(&caller, "observe-merge")?;
     let rec = state.store.observe_pr_merge(
         req.pr_number,
         &req.merged_head_sha,
@@ -628,6 +675,32 @@ async fn handle_abandon(
 }
 
 #[derive(Deserialize)]
+struct ScrumCycleReq {
+    scope: String,
+    pm_header: String,
+}
+
+async fn handle_scrum_cycle(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ScrumCycleReq>,
+) -> Result<impl IntoResponse, ApiError> {
+    let caller = require_bearer(&state, &headers)?;
+    enforce_actor_matches_caller(&state, &caller, Some(&req.pm_header))?;
+    let rep = pm_scrum(&state.store, &req.scope, &req.pm_header, now_epoch_ms())?;
+    Ok(Json(rep))
+}
+
+async fn handle_list_laws(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let _caller = require_bearer(&state, &headers)?;
+    let laws = state.store.list_laws()?;
+    Ok(Json(serde_json::json!({ "laws": laws })))
+}
+
+#[derive(Deserialize)]
 struct RatifyLawReq {
     law_id: String,
     version: u32,
@@ -641,9 +714,17 @@ async fn handle_ratify_law(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(req): Json<RatifyLawReq>,
-) -> Result<impl IntoResponse, ApiError> {
-    let _caller = require_bearer(&state, &headers)?;
-    let rec = state.store.ratify_law(
+) -> Result<Response, ApiError> {
+    let caller = require_bearer(&state, &headers)?;
+    let Some(caller_team) = caller.bound_team_name.as_deref() else {
+        return Err(TeamLoomError::Forbidden(
+            "constitutional laws require two-seat consent from active pm-header and pm-pair seats"
+                .to_string(),
+        )
+        .into());
+    };
+    let (ratified_now, rec) = state.store.submit_law_consent(
+        caller_team,
         &req.law_id,
         req.version,
         &req.title,
@@ -652,7 +733,27 @@ async fn handle_ratify_law(
         &req.pair_team,
         now_epoch_ms(),
     )?;
-    Ok(Json(rec))
+    if ratified_now {
+        Ok((
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "status": "ratified",
+                "law": rec,
+            })),
+        )
+            .into_response())
+    } else {
+        Ok((
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({
+                "status": "pending_peer_consent",
+                "law_id": req.law_id,
+                "version": req.version,
+                "consented_by": caller_team,
+            })),
+        )
+            .into_response())
+    }
 }
 
 #[derive(Deserialize)]
@@ -729,6 +830,7 @@ async fn handle_signal_durable(
     )?;
     Ok(Json(serde_json::json!({
         "outcome": format!("{outcome:?}"),
+        "payload": req.payload,
         "task": task,
     })))
 }
@@ -748,6 +850,20 @@ async fn handle_restart_durable(
         .store
         .record_durable_restart(&req.task_id, now_epoch_ms())?;
     Ok(Json(rec))
+}
+
+async fn handle_dynamic_teamwork(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(plan): Json<DynamicTeamworkPlan>,
+) -> Result<impl IntoResponse, ApiError> {
+    let caller = require_bearer(&state, &headers)?;
+    enforce_actor_matches_caller(&state, &caller, Some(&plan.pm_header_team))?;
+    let (msgs, task) = teamloom_core::sdk::dynamic_teamwork(&state.store, &plan, now_epoch_ms())?;
+    Ok(Json(serde_json::json!({
+        "dispatched_msg_ids": msgs,
+        "parked_task": task,
+    })))
 }
 
 async fn handle_list_kanban(
@@ -772,7 +888,8 @@ async fn handle_apply_kanban(
     headers: HeaderMap,
     Json(req): Json<ApplyKanbanReq>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _caller = require_bearer(&state, &headers)?;
+    let caller = require_bearer(&state, &headers)?;
+    enforce_actor_matches_caller(&state, &caller, Some(&req.actor))?;
     let res = state.store.apply_kanban_sprint(
         &req.scope,
         req.expected_version,
@@ -788,7 +905,8 @@ async fn handle_upsert_pool(
     headers: HeaderMap,
     Json(req): Json<SymphonyPoolSpec>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _caller = require_bearer(&state, &headers)?;
+    let caller = require_bearer(&state, &headers)?;
+    require_operator(&caller, "upsert-symphony-pool")?;
     state.store.upsert_symphony_pool(&req)?;
     Ok(Json(serde_json::json!({ "ok": true })))
 }
@@ -798,7 +916,8 @@ async fn handle_upsert_issue(
     headers: HeaderMap,
     Json(req): Json<SymphonyWorkItem>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _caller = require_bearer(&state, &headers)?;
+    let caller = require_bearer(&state, &headers)?;
+    require_operator(&caller, "upsert-symphony-issue")?;
     state.store.upsert_symphony_issue(&req, now_epoch_ms())?;
     Ok(Json(serde_json::json!({ "ok": true })))
 }
@@ -815,7 +934,8 @@ async fn handle_claim_issue(
     headers: HeaderMap,
     Json(req): Json<ClaimIssueReq>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _caller = require_bearer(&state, &headers)?;
+    let caller = require_bearer(&state, &headers)?;
+    enforce_actor_matches_caller(&state, &caller, Some(&req.holder_team))?;
     let ceilings = CapacityCeilings {
         active_per_pool: 4,
         active_all: 12,
@@ -902,7 +1022,8 @@ async fn handle_accept_issue(
     headers: HeaderMap,
     Json(req): Json<AcceptIssueReq>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _caller = require_bearer(&state, &headers)?;
+    let caller = require_bearer(&state, &headers)?;
+    enforce_actor_matches_caller(&state, &caller, Some(&req.reviewer_team))?;
     let (item, pts) = state.store.accept_symphony_issue(
         &req.issue_id,
         req.expected_version,
@@ -1009,48 +1130,434 @@ async fn handle_board_state(
 }
 
 async fn handle_board_html() -> Html<&'static str> {
-    Html(
-        r#"<!doctype html>
+    Html(BOARD_HTML)
+}
+
+const BOARD_HTML: &str = r#"<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <title>teamloom · Read-Only Kanban & Swarm Cockpit</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>teamloom · Scrum KANBAN & Multi-Host Swarm Cockpit</title>
   <style>
-    body { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; background: #0d1117; color: #e6edf3; margin: 24px; }
-    h1, h2 { color: #58a6ff; }
-    .card { background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 16px; margin-bottom: 16px; }
-    pre { overflow-x: auto; color: #c9d1d9; }
-    button, input { background: #21262d; color: #e6edf3; border: 1px solid #30363d; border-radius: 6px; padding: 6px 10px; }
+    :root {
+      --bg: #0b0f17;
+      --panel: #131a26;
+      --panel-2: #192231;
+      --border: #263349;
+      --text: #e6edf3;
+      --muted: #8b9bb4;
+      --accent: #58a6ff;
+      --green: #3fb950;
+      --yellow: #d29922;
+      --red: #f85149;
+      --purple: #a371f7;
+      --cyan: #39c5cf;
+    }
+    * { box-sizing: border-box; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      margin: 0;
+      padding: 20px 24px 48px;
+      line-height: 1.45;
+    }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 18px;
+      padding-bottom: 14px;
+      border-bottom: 1px solid var(--border);
+    }
+    .brand { display: flex; align-items: center; gap: 12px; }
+    .brand h1 { font-size: 20px; margin: 0; color: var(--text); letter-spacing: -0.2px; }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: var(--panel-2);
+      color: var(--muted);
+    }
+    .badge.green { color: var(--green); border-color: rgba(63,185,80,0.4); background: rgba(63,185,80,0.1); }
+    .badge.yellow { color: var(--yellow); border-color: rgba(210,153,34,0.4); background: rgba(210,153,34,0.1); }
+    .badge.red { color: var(--red); border-color: rgba(248,81,73,0.4); background: rgba(248,81,73,0.1); }
+    .badge.blue { color: var(--accent); border-color: rgba(88,166,255,0.4); background: rgba(88,166,255,0.1); }
+    .badge.purple { color: var(--purple); border-color: rgba(163,113,247,0.4); background: rgba(163,113,247,0.1); }
+    .controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    button, input {
+      background: var(--panel-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 11px;
+      font-size: 12px;
+    }
+    button { cursor: pointer; font-weight: 500; }
+    button:hover { border-color: var(--accent); }
+    .kpis {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(165px, 1fr));
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+    .kpi {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+    }
+    .kpi .label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.5px; color: var(--muted); }
+    .kpi .val { font-size: 22px; font-weight: 700; margin-top: 4px; }
+    .kpi .sub { font-size: 11px; color: var(--muted); margin-top: 2px; }
+    .tabs {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-bottom: 14px;
+    }
+    .tab {
+      padding: 6px 12px;
+      border-radius: 8px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      color: var(--muted);
+      cursor: pointer;
+      font-size: 12px;
+      font-weight: 600;
+    }
+    .tab.active {
+      background: rgba(88,166,255,0.15);
+      color: var(--accent);
+      border-color: var(--accent);
+    }
+    .kanban-grid {
+      display: grid;
+      grid-template-columns: repeat(6, minmax(235px, 1fr));
+      gap: 12px;
+      overflow-x: auto;
+      padding-bottom: 8px;
+      margin-bottom: 24px;
+    }
+    .col {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      display: flex;
+      flex-direction: column;
+      min-height: 280px;
+    }
+    .col-hdr {
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 12px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.4px;
+    }
+    .col-body { padding: 10px; display: flex; flex-direction: column; gap: 10px; }
+    .kcard {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 11px;
+      font-size: 12.5px;
+    }
+    .kcard-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; margin-bottom: 6px; }
+    .kcard-id { font-weight: 700; color: var(--accent); font-size: 11.5px; }
+    .kcard-title { font-weight: 600; color: var(--text); margin-bottom: 7px; }
+    .kcard-meta { display: flex; flex-wrap: wrap; gap: 5px; font-size: 11px; color: var(--muted); }
+    .kcard-summary {
+      margin-top: 7px;
+      padding-top: 6px;
+      border-top: 1px dashed var(--border);
+      font-size: 11.5px;
+      color: #b7c4d6;
+    }
+    .kcard-blocker {
+      margin-top: 7px;
+      padding: 5px 7px;
+      border-radius: 5px;
+      background: rgba(248,81,73,0.12);
+      border: 1px solid rgba(248,81,73,0.35);
+      color: #ffa198;
+      font-size: 11px;
+    }
+    .section-grid {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 18px;
+    }
+    .panel {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px 16px;
+      overflow-x: auto;
+    }
+    .panel h2 { font-size: 14px; margin: 0 0 12px; color: var(--accent); text-transform: uppercase; letter-spacing: 0.4px; }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th { color: var(--muted); font-weight: 600; font-size: 11px; text-transform: uppercase; }
+    #pair-box { margin-bottom: 16px; display: none; }
   </style>
 </head>
 <body>
-  <h1>teamloom · PM Control Plane & Symphony Kanban Cockpit</h1>
-  <div class="card">
-    <button onclick="requestCode()">Request 12-Hex Pairing Code</button>
-    <input id="tok" placeholder="Paste approved board_session_token" size="42" />
-    <button onclick="saveSession()">Connect Read-Only Board</button>
-    <div id="pair-msg"></div>
+  <header>
+    <div class="brand">
+      <h1>teamloom · Scrum KANBAN &amp; Multi-Host Swarm Cockpit</h1>
+      <span id="conn-badge" class="badge yellow">Connecting...</span>
+      <span class="badge purple mono">Verus Verified</span>
+    </div>
+    <div class="controls">
+      <input id="search" placeholder="Filter cards / owner / PR..." oninput="render()" size="24" />
+      <button onclick="refresh()">Refresh Now</button>
+      <button onclick="togglePair()">Pair Browser</button>
+    </div>
+  </header>
+
+  <div id="pair-box" class="panel">
+    <h2>12-Hex Read-Only Browser Pairing</h2>
+    <div class="controls">
+      <button onclick="requestCode()">1. Generate 12-Hex Code</button>
+      <input id="tok" placeholder="2. Paste approved board_session_token" size="44" class="mono" />
+      <button onclick="saveSession()">3. Save Session</button>
+      <span id="pair-msg" class="mono" style="font-size:12px;color:var(--cyan);"></span>
+    </div>
   </div>
-  <div class="card"><h2>Live Verified Snapshot</h2><pre id="out">Not paired yet.</pre></div>
+
+  <div id="kpis" class="kpis"></div>
+  <div id="sprint-tabs" class="tabs"></div>
+  <div id="kanban" class="kanban-grid"></div>
+
+  <div class="section-grid">
+    <div class="panel">
+      <h2>Anti-Trap PR Gate-Loop Circuits &amp; Symphony Pipeline</h2>
+      <div id="circuits-table"></div>
+    </div>
+    <div class="panel">
+      <h2>Multi-Host Heterogeneous AI Engineer Daemon Seats</h2>
+      <div id="seats-table"></div>
+    </div>
+    <div class="panel">
+      <h2>Bilaterally Ratified Constitutional Laws (PM-Header &amp; PM-Pair)</h2>
+      <div id="laws-table"></div>
+    </div>
+  </div>
+
   <script>
+    let SNAP = null;
+    let ACTIVE_SPRINT = 'ALL';
+    let SESSION_PARAM = new URLSearchParams(window.location.search).get('session') || '';
+    if (SESSION_PARAM) {
+      document.cookie = 'teamloom_board=' + encodeURIComponent(SESSION_PARAM) + '; Path=/; SameSite=Lax';
+    }
+
+    function esc(s) {
+      return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+    function togglePair() {
+      const el = document.getElementById('pair-box');
+      el.style.display = el.style.display === 'block' ? 'none' : 'block';
+    }
     async function requestCode() {
       const r = await fetch('/api/board/pair', { method: 'POST' });
       const d = await r.json();
-      document.getElementById('pair-msg').textContent = 'Run in terminal: ' + d.approve_command;
+      document.getElementById('pair-msg').textContent = 'Run: ' + d.approve_command;
     }
     function saveSession() {
       const v = document.getElementById('tok').value.trim();
-      document.cookie = 'teamloom_board=' + encodeURIComponent(v) + '; Path=/; SameSite=Strict';
+      if (!v) return;
+      SESSION_PARAM = v;
+      document.cookie = 'teamloom_board=' + encodeURIComponent(v) + '; Path=/; SameSite=Lax';
       refresh();
     }
-    async function refresh() {
-      const r = await fetch('/api/board/state');
-      const d = await r.json();
-      document.getElementById('out').textContent = JSON.stringify(d, null, 2);
+    function badgeClass(v) {
+      const s = String(v || '').toLowerCase();
+      if (['done','pass','success','merged','active','conforming','accepted'].includes(s)) return 'green';
+      if (['review','remediating','idle','pending','ci','lab'].includes(s)) return 'yellow';
+      if (['blocked','hold','failure','tripped_gate_loop','quota_cooldown','out_of_band','uncertain'].includes(s)) return 'red';
+      if (['pm-header','pm-pair'].includes(s)) return 'purple';
+      return 'blue';
     }
+    async function refresh() {
+      try {
+        const url = SESSION_PARAM ? ('/api/board/state?session=' + encodeURIComponent(SESSION_PARAM)) : '/api/board/state';
+        const r = await fetch(url);
+        if (!r.ok) {
+          document.getElementById('conn-badge').className = 'badge red';
+          document.getElementById('conn-badge').textContent = 'Unpaired (click Pair Browser)';
+          document.getElementById('pair-box').style.display = 'block';
+          return;
+        }
+        SNAP = await r.json();
+        document.getElementById('conn-badge').className = 'badge green';
+        document.getElementById('conn-badge').textContent = 'Live · Epoch ' + SNAP.leader_epoch;
+        render();
+      } catch (e) {
+        document.getElementById('conn-badge').className = 'badge red';
+        document.getElementById('conn-badge').textContent = 'Offline';
+      }
+    }
+    function setSprint(sc) { ACTIVE_SPRINT = sc; render(); }
+
+    function render() {
+      if (!SNAP) return;
+      const q = (document.getElementById('search').value || '').trim().toLowerCase();
+      const sprints = SNAP.kanban_sprints || [];
+      let allCards = [];
+      for (const sp of sprints) {
+        const cardsObj = sp.cards || {};
+        for (const k of Object.keys(cardsObj)) {
+          allCards.push({ ...cardsObj[k], _scope: sp.scope, _ver: sp.version });
+        }
+      }
+      const doneAll = allCards.filter(c => c.state === 'done').length;
+      const activeSeats = (SNAP.teams || []).filter(t => t.state === 'active' || t.state === 'idle').length;
+      const openCircuits = (SNAP.pr_circuits || []).filter(c => c.status !== 'merged' && c.status !== 'abandoned').length;
+      const mergedCircuits = (SNAP.pr_circuits || []).filter(c => c.status === 'merged').length;
+
+      document.getElementById('kpis').innerHTML = [
+        { l: 'Kanban Delivery', v: doneAll + ' / ' + allCards.length, s: sprints.length + ' Scrum Sprints' },
+        { l: 'PR Gate Circuits', v: openCircuits + ' Open · ' + mergedCircuits + ' Merged', s: (SNAP.pr_circuits || []).length + ' Tracked PRs' },
+        { l: 'Multi-Host Swarm', v: activeSeats + ' Ready / ' + (SNAP.teams || []).length, s: 'Mode: ' + SNAP.project_mode },
+        { l: 'Duplex A2A Queue', v: SNAP.unread_a2a_messages + ' Unsettled', s: SNAP.total_a2a_messages + ' Total Envelopes' },
+        { l: 'Symphony & Laws', v: (SNAP.laws || []).length + ' Laws · ' + SNAP.project_points + ' pts', s: 'Fencing Epoch ' + SNAP.leader_epoch },
+      ].map(x => `<div class="kpi"><div class="label">${esc(x.l)}</div><div class="val">${esc(x.v)}</div><div class="sub">${esc(x.s)}</div></div>`).join('');
+
+      let tabsHtml = `<button class="tab ${ACTIVE_SPRINT === 'ALL' ? 'active' : ''}" onclick="setSprint('ALL')">All Sprints (${allCards.length})</button>`;
+      for (const sp of sprints) {
+        const list = Object.values(sp.cards || {});
+        const d = list.filter(c => c.state === 'done').length;
+        const label = sp.sprint_name ? `${sp.scope} · ${sp.sprint_name}` : sp.scope;
+        tabsHtml += `<button class="tab ${ACTIVE_SPRINT === sp.scope ? 'active' : ''}" onclick="setSprint('${esc(sp.scope)}')">${esc(label)} (${d}/${list.length} · v${sp.version})</button>`;
+      }
+      document.getElementById('sprint-tabs').innerHTML = tabsHtml;
+
+      const filtered = allCards.filter(c => {
+        if (ACTIVE_SPRINT !== 'ALL' && c._scope !== ACTIVE_SPRINT) return false;
+        if (!q) return true;
+        const hay = `${c.card_id} ${c.title} ${c.owner_team||''} ${c._scope} ${c.pr_number||''} ${c.result_summary||''} ${c.blocker||''}`.toLowerCase();
+        return hay.includes(q);
+      });
+
+      const cols = [
+        { key: 'backlog', title: 'Backlog' },
+        { key: 'todo', title: 'Todo' },
+        { key: 'active', title: 'In Progress' },
+        { key: 'review', title: 'In Review' },
+        { key: 'blocked', title: 'Blocked' },
+        { key: 'done', title: 'Done' },
+      ];
+      document.getElementById('kanban').innerHTML = cols.map(col => {
+        const items = filtered.filter(c => c.state === col.key);
+        const pts = items.reduce((a, c) => a + (c.points || 0), 0);
+        const cardsHtml = items.map(c => `
+          <div class="kcard">
+            <div class="kcard-top">
+              <span class="kcard-id mono">${esc(c.card_id)}</span>
+              <span>
+                ${c.points ? `<span class="badge blue mono">${c.points}pt</span>` : ''}
+                <span class="badge mono">${esc(c._scope)}</span>
+              </span>
+            </div>
+            <div class="kcard-title">${esc(c.title)}</div>
+            <div class="kcard-meta">
+              ${c.owner_team ? `<span class="badge">${esc(c.owner_team)}</span>` : ''}
+              ${c.pr_number ? `<span class="badge purple mono">PR #${c.pr_number}</span>` : ''}
+            </div>
+            ${c.result_summary ? `<div class="kcard-summary">${esc(c.result_summary)}</div>` : ''}
+            ${c.blocker ? `<div class="kcard-blocker">Blocker: ${esc(c.blocker)}</div>` : ''}
+          </div>
+        `).join('');
+        return `
+          <div class="col">
+            <div class="col-hdr">
+              <span>${esc(col.title)}</span>
+              <span class="badge ${badgeClass(col.key)} mono">${items.length}${pts ? ' · ' + pts + 'pt' : ''}</span>
+            </div>
+            <div class="col-body">${cardsHtml || '<div style="color:var(--muted);font-size:11.5px;">No cards</div>'}</div>
+          </div>
+        `;
+      }).join('');
+
+      const symMap = {};
+      for (const pair of (SNAP.symphony_issues || [])) {
+        if (pair[0] && pair[0].linked_pr) symMap[pair[0].linked_pr] = pair[1];
+      }
+      const circuits = SNAP.pr_circuits || [];
+      document.getElementById('circuits-table').innerHTML = circuits.length ? `
+        <table>
+          <thead><tr><th>PR</th><th>Owner</th><th>Status</th><th>Symphony Phase</th><th>Head / Patch</th><th>CI</th><th>Verifier Gate</th><th>Delivery Gate</th><th>Objections</th><th>Conformity</th></tr></thead>
+          <tbody>
+            ${circuits.map(c => `
+              <tr>
+                <td class="mono"><strong>#${c.pr_number}</strong></td>
+                <td>${esc(c.owner_team)}</td>
+                <td><span class="badge ${badgeClass(c.status)} mono">${esc(c.status)}</span></td>
+                <td><span class="badge ${badgeClass(symMap[c.pr_number] || '')} mono">${esc(symMap[c.pr_number] || '-')}</span></td>
+                <td class="mono">${esc(c.head_sha.slice(0,10))} / ${esc(c.patch_hash.slice(0,10))}</td>
+                <td><span class="badge ${badgeClass(c.ci_state)} mono">${esc(c.ci_state)}</span></td>
+                <td><span class="badge ${badgeClass(c.verifier_verdict)} mono">${esc(c.verifier_verdict)}</span> ${c.verifier_team ? `<span class="mono">(${esc(c.verifier_team)})</span>` : ''}</td>
+                <td><span class="badge ${badgeClass(c.delivery_verdict)} mono">${esc(c.delivery_verdict)}</span> ${c.delivery_team ? `<span class="mono">(${esc(c.delivery_team)})</span>` : ''}</td>
+                <td class="mono">${c.objection_count} / ${c.max_objections} (grants ${c.judge_grants_used}/${c.max_judge_grants})</td>
+                <td>${c.merge_conformity ? `<span class="badge ${badgeClass(c.merge_conformity)} mono">${esc(c.merge_conformity)}</span>` : '-'}</td>
+              </tr>
+            `).join('')}
+          </tbody>
+        </table>` : '<div style="color:var(--muted);">No tracked PR circuits.</div>';
+
+      const seats = SNAP.teams || [];
+      document.getElementById('seats-table').innerHTML = seats.length ? `
+        <table>
+          <thead><tr><th>Team Seat</th><th>Role</th><th>Host</th><th>CLI Client</th><th>State</th><th>Session ID</th><th>Tern Pane</th><th>Epoch</th></tr></thead>
+          <tbody>
+            ${seats.map(t => `
+              <tr>
+                <td class="mono"><strong>${esc(t.team_name)}</strong></td>
+                <td><span class="badge ${badgeClass(t.role)} mono">${esc(t.role)}</span></td>
+                <td class="mono">${esc(t.host)}</td>
+                <td class="mono">${esc(t.client)}</td>
+                <td><span class="badge ${badgeClass(t.state)} mono">${esc(t.state)}</span></td>
+                <td class="mono">${esc(t.session_id || '-')}</td>
+                <td class="mono">${esc(t.pane_id || '-')}</td>
+                <td class="mono">${t.epoch}</td>
+              </tr>
+            `).join('')}
+          </tbody>
+        </table>` : '<div style="color:var(--muted);">No seats registered.</div>';
+
+      const laws = SNAP.laws || [];
+      document.getElementById('laws-table').innerHTML = laws.length ? `
+        <table>
+          <thead><tr><th>Law ID</th><th>Ver</th><th>Title</th><th>Co-Ratifiers (Header + Pair)</th><th>Specification</th></tr></thead>
+          <tbody>
+            ${laws.map(l => `
+              <tr>
+                <td class="mono"><strong>${esc(l.law_id)}</strong></td>
+                <td class="mono">v${l.version}</td>
+                <td><strong>${esc(l.title)}</strong></td>
+                <td class="mono">${esc(l.header_ratifier)} + ${esc(l.pair_ratifier)}</td>
+                <td>${esc(l.body_en)}</td>
+              </tr>
+            `).join('')}
+          </tbody>
+        </table>` : '<div style="color:var(--muted);">No bilaterally ratified laws yet.</div>';
+    }
+
     refresh();
+    setInterval(refresh, 5000);
   </script>
 </body>
-</html>"#,
-    )
-}
+</html>"#;

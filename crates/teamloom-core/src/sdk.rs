@@ -175,6 +175,11 @@ pub fn dynamic_teamwork(
         wait_signals.push(("lane_done".to_string(), lane.lane_id.clone()));
     }
 
+    if !wait_signals.is_empty() && store.are_signals_consumed(&plan.run_id, &wait_signals)? {
+        let existing = store.create_durable_task(&plan.run_id, &plan.pm_header_team, 3, now_ms)?;
+        return Ok((msg_ids, existing));
+    }
+
     let parked = store.park_durable_task(
         &plan.run_id,
         WaitPolicy::All,

@@ -850,7 +850,7 @@ dependencies = [
 
 [[package]]
 name = "teamloom-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "serde",
@@ -864,7 +864,7 @@ dependencies = [
 
 [[package]]
 name = "teamloom-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "rusqlite",
@@ -879,14 +879,14 @@ dependencies = [
 
 [[package]]
 name = "teamloom-formal"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "vstd",
 ]
 
 [[package]]
 name = "teamloom-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "serde",
@@ -901,7 +901,7 @@ dependencies = [
 
 [[package]]
 name = "teamloom-symphony"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -935,6 +935,7 @@ version = "1.55.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ecb21a858e7bdbe77dd1bc4a733743458aa1264d26f127ee7de297c57de2af1e"
 dependencies = [
+ "bytes",
  "libc",
  "mio",
  "pin-project-lite",

@@ -9,11 +9,11 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.96"
 license = "MIT"
-authors = ["Arthur Wang and TeamLoom Contributors"]
+authors = ["TeamLoom Contributors"]
 repository = "https://github.com/lwyBZss8924d/teamloom"
 
 [workspace.metadata.verus]
@@ -35,7 +35,7 @@ teamloom-formal = { path = "crates/teamloom-formal" }
 teamloom-server = { path = "crates/teamloom-server" }
 teamloom-symphony = { path = "crates/teamloom-symphony" }
 thiserror = "2.0"
-tokio = { version = "1.53", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1.53", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 uuid = { version = "1.27", features = ["serde", "v4"] }
 vstd = "=0.0.0-2026-11-22-0344"
 

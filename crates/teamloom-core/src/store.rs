@@ -43,8 +43,9 @@ use uuid::Uuid;
 
 use crate::error::TeamLoomError;
 use crate::guard::{
-    compute_verbatim_patch_id, nonzero_digest_u64, sha256_hex, validate_english_a2a_text,
-    validate_git_oid, validate_identifier, validate_shared_rel_path, verify_sha256_match,
+    compute_verbatim_patch_id, detect_secret_pattern, nonzero_digest_u64, sha256_hex,
+    validate_english_a2a_text, validate_git_oid, validate_identifier, validate_shared_rel_path,
+    verify_sha256_match,
 };
 
 /// Current UTC epoch timestamp in milliseconds.
@@ -285,6 +286,9 @@ pub struct DurableTaskRecord {
     pub wait_until_ms: Option<u64>,
     /// Last wake cause (`still_sleeping`, `early_signal`, `live_signal`, `deadline_expired`).
     pub last_wake_kind: String,
+    /// Delivered signal payloads captured for this task (`T10`).
+    #[serde(default)]
+    pub signalled_payloads: Vec<serde_json::Value>,
     /// Updated UTC ms.
     pub updated_ms: u64,
 }
@@ -306,6 +310,9 @@ pub struct SystemStatusSnapshot {
     pub kanban_sprints: Vec<KanbanSprint>,
     /// Symphony work items with derived effective phases.
     pub symphony_issues: Vec<(SymphonyWorkItem, String)>,
+    /// Bilaterally ratified constitutional laws (`C7`).
+    #[serde(default)]
+    pub laws: Vec<LawRecord>,
     /// Total A2A messages stored.
     pub total_a2a_messages: u64,
     /// Unsettled unread A2A messages.
@@ -518,6 +525,15 @@ impl TeamLoomStore {
                 session_token_sha256 TEXT,
                 expires_ms INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS pending_law_consents (
+                law_id TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                payload_sha256 TEXT NOT NULL,
+                seat_role TEXT NOT NULL,
+                seat_team TEXT NOT NULL,
+                consented_ms INTEGER NOT NULL,
+                PRIMARY KEY(law_id, version, seat_role)
+            );
             CREATE TABLE IF NOT EXISTS audit_events (
                 event_seq INTEGER PRIMARY KEY AUTOINCREMENT,
                 category TEXT NOT NULL,
@@ -543,7 +559,7 @@ impl TeamLoomStore {
             )?;
         } else if !op_hash.is_empty() {
             conn.execute(
-                "UPDATE meta SET operator_token_sha256 = ?1 WHERE id = 1",
+                "UPDATE meta SET operator_token_sha256 = ?1 WHERE id = 1 AND operator_token_sha256 = ''",
                 params![op_hash],
             )?;
         }
@@ -945,6 +961,11 @@ impl TeamLoomStore {
         content: &[u8],
     ) -> Result<AttachmentRef, TeamLoomError> {
         validate_shared_rel_path(rel_path)?;
+        if let Some(secret_kind) = detect_secret_pattern(&String::from_utf8_lossy(content)) {
+            return Err(TeamLoomError::SecretOrInjectionBlocked(format!(
+                "shared artifact '{rel_path}' contains forbidden credential/secret pattern ({secret_kind})"
+            )));
+        }
         let full_path = self.shared_dir.join(rel_path);
         let digest_hex = sha256_hex(content);
         if full_path.exists() {
@@ -1246,7 +1267,7 @@ impl TeamLoomStore {
                 if !visible {
                     continue;
                 }
-                if let Some(lms) = lease_ms.filter(|v| *v > 0) {
+                if let Some(lms) = lease_ms.filter(|v| *v > 0).map(|v| v.min(3_600_000)) {
                     let until = now_ms.saturating_add(lms);
                     tx.execute(
                         "UPDATE a2a_messages
@@ -1589,6 +1610,16 @@ impl TeamLoomStore {
         }
 
         let reviewer_snap = Self::load_seat_snapshot_tx(&tx, reviewer_team)?;
+        if !is_delivery_gate && reviewer_snap.role != ActorRole::PrVerifier {
+            return Err(TeamLoomError::Forbidden(format!(
+                "seat '{reviewer_team}' must hold role 'pr-verifier' to record verifier verdict"
+            )));
+        }
+        if is_delivery_gate && reviewer_snap.role != ActorRole::DeliveryReviewer {
+            return Err(TeamLoomError::Forbidden(format!(
+                "seat '{reviewer_team}' must hold role 'delivery-reviewer' to record delivery verdict"
+            )));
+        }
         let active_header = Self::active_role_holder_tx(&tx, "pm-header", now_ms)?.unwrap_or(0);
         let was_tripped = loaded.formal.status == CircuitStatus::TrippedGateLoop;
 
@@ -1621,6 +1652,12 @@ impl TeamLoomStore {
             loaded.record.delivery_team.as_deref()
         };
 
+        let res_hash = if outcome.state.residual_accepted_patch_id.is_some() {
+            loaded.record.residual_accepted_patch_hash.as_deref()
+        } else {
+            None
+        };
+
         Self::save_circuit_tx(
             &tx,
             pr_number,
@@ -1630,7 +1667,7 @@ impl TeamLoomStore {
             &loaded.record.patch_hash,
             ver_name,
             del_name,
-            loaded.record.residual_accepted_patch_hash.as_deref(),
+            res_hash,
             loaded.record.merge_commit_sha.as_deref(),
             outcome.state,
             now_ms,
@@ -2060,6 +2097,123 @@ impl TeamLoomStore {
         })
     }
 
+    /// Record one PM seat's consent toward bilateral law ratification (`T6`, `C7`);
+    /// commits to `harness_laws` only once BOTH active `pm-header` and `pm-pair` submit matching law text.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_law_consent(
+        &self,
+        caller_team: &str,
+        law_id: &str,
+        new_version: u32,
+        title: &str,
+        body_en: &str,
+        header_team: &str,
+        pair_team: &str,
+        now_ms: u64,
+    ) -> Result<(bool, Option<LawRecord>), TeamLoomError> {
+        validate_identifier("law_id", law_id)?;
+        validate_english_a2a_text("title", title, false)?;
+        validate_english_a2a_text("body_en", body_en, true)?;
+        if new_version > 10_000 {
+            return Err(TeamLoomError::InvalidInput(
+                "law version out of range".to_string(),
+            ));
+        }
+        let seat_role = if caller_team == header_team {
+            "pm-header"
+        } else if caller_team == pair_team {
+            "pm-pair"
+        } else {
+            return Err(TeamLoomError::Forbidden(
+                "only the active pm-header or pm-pair seat may submit law consent".to_string(),
+            ));
+        };
+        let payload_sha = sha256_hex(
+            format!("{law_id}\n{new_version}\n{header_team}\n{pair_team}\n{title}\n{body_en}")
+                .as_bytes(),
+        );
+        {
+            let conn = self.lock_conn()?;
+            let snap = Self::load_seat_snapshot_tx(&conn, caller_team)?;
+            let expected_role = parse_actor_role(seat_role)?;
+            if snap.role != expected_role
+                || !Self::is_active_role_holder_tx(&conn, snap.team_id, expected_role, now_ms)?
+            {
+                return Err(TeamLoomError::Forbidden(format!(
+                    "seat '{caller_team}' is not the active '{seat_role}'"
+                )));
+            }
+            conn.execute(
+                "INSERT INTO pending_law_consents (law_id, version, payload_sha256, seat_role, seat_team, consented_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(law_id, version, seat_role) DO UPDATE SET
+                    payload_sha256 = excluded.payload_sha256,
+                    seat_team = excluded.seat_team,
+                    consented_ms = excluded.consented_ms",
+                params![
+                    law_id,
+                    new_version,
+                    payload_sha,
+                    seat_role,
+                    caller_team,
+                    i64::try_from(now_ms).unwrap_or(i64::MAX),
+                ],
+            )?;
+            let peer_role = if seat_role == "pm-header" {
+                "pm-pair"
+            } else {
+                "pm-header"
+            };
+            let peer_sha: Option<String> = conn
+                .query_row(
+                    "SELECT payload_sha256 FROM pending_law_consents
+                     WHERE law_id = ?1 AND version = ?2 AND seat_role = ?3",
+                    params![law_id, new_version, peer_role],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if peer_sha.as_deref() != Some(payload_sha.as_str()) {
+                return Ok((false, None));
+            }
+        }
+        let ratified = self.ratify_law(
+            law_id,
+            new_version,
+            title,
+            body_en,
+            header_team,
+            pair_team,
+            now_ms,
+        )?;
+        Ok((true, Some(ratified)))
+    }
+
+    /// List all bilaterally ratified constitutional laws (`C7`).
+    pub fn list_laws(&self) -> Result<Vec<LawRecord>, TeamLoomError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT law_id, version, title, body_en, header_ratifier, pair_ratifier, ratified_ms
+             FROM harness_laws ORDER BY law_id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let ms_i: i64 = r.get(6)?;
+            Ok(LawRecord {
+                law_id: r.get(0)?,
+                version: r.get(1)?,
+                title: r.get(2)?,
+                body_en: r.get(3)?,
+                header_ratifier: r.get(4)?,
+                pair_ratifier: r.get(5)?,
+                ratified_ms: u64::try_from(ms_i).unwrap_or(0),
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
     /// Upsert a `teamwork_runs` orchestration state while enforcing terminal absorbing states (`N10`).
     pub fn upsert_teamwork_run(
         &self,
@@ -2139,9 +2293,36 @@ impl TeamLoomStore {
                 i64::try_from(now_ms).unwrap_or(i64::MAX),
             ],
         )?;
+        Self::sweep_task_deadline_tx(&tx, task_id, now_ms)?;
         let rec = Self::load_durable_task_tx(&tx, task_id)?;
         tx.commit()?;
         Ok(rec)
+    }
+
+    /// Check whether every `(signal_name, signal_key)` for `task_id` has already been consumed (`T10` restart replay).
+    pub fn are_signals_consumed(
+        &self,
+        task_id: &str,
+        signals: &[(String, String)],
+    ) -> Result<bool, TeamLoomError> {
+        if signals.is_empty() {
+            return Ok(false);
+        }
+        let conn = self.lock_conn()?;
+        for (sname, skey) in signals {
+            let st: Option<String> = conn
+                .query_row(
+                    "SELECT slot_state FROM durable_signals
+                     WHERE task_id = ?1 AND signal_name = ?2 AND signal_key = ?3",
+                    params![task_id, sname, skey],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if st.as_deref() != Some("consumed") {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Park a durable task on typed signals and/or deadline (`step_park_task` — `I1`).
@@ -2257,7 +2438,13 @@ impl TeamLoomStore {
         let signal_valid = validate_identifier("task_id", task_id).is_ok()
             && validate_identifier("signal_name", signal_name).is_ok()
             && validate_identifier("signal_key", signal_key).is_ok();
-        let payload_bytes = serde_json::to_vec(payload).unwrap_or_default();
+        let payload_str = serde_json::to_string(payload).unwrap_or_else(|_| "null".to_string());
+        if let Some(secret_kind) = detect_secret_pattern(&payload_str) {
+            return Err(TeamLoomError::SecretOrInjectionBlocked(format!(
+                "signal payload contains forbidden credential/secret pattern ({secret_kind})"
+            )));
+        }
+        let payload_bytes = payload_str.as_bytes().to_vec();
         let incoming_hash = nonzero_digest_u64(&payload_bytes);
 
         if !signal_valid {
@@ -2511,6 +2698,32 @@ impl TeamLoomStore {
         validate_identifier("scope", scope)?;
         for c in &cards {
             validate_identifier("card_id", &c.card_id)?;
+            if let Some(kind) = detect_secret_pattern(&c.title) {
+                return Err(TeamLoomError::SecretOrInjectionBlocked(format!(
+                    "card title contains secret ({kind})"
+                )));
+            }
+            if let Some(b) = &c.blocker {
+                if let Some(kind) = detect_secret_pattern(b) {
+                    return Err(TeamLoomError::SecretOrInjectionBlocked(format!(
+                        "card blocker contains secret ({kind})"
+                    )));
+                }
+            }
+            if let Some(s) = &c.result_summary {
+                if let Some(kind) = detect_secret_pattern(s) {
+                    return Err(TeamLoomError::SecretOrInjectionBlocked(format!(
+                        "card result_summary contains secret ({kind})"
+                    )));
+                }
+            }
+            if let Some(ev) = &c.evidence_ref {
+                if let Some(kind) = detect_secret_pattern(ev) {
+                    return Err(TeamLoomError::SecretOrInjectionBlocked(format!(
+                        "card evidence_ref contains secret ({kind})"
+                    )));
+                }
+            }
         }
         let conn = self.lock_conn()?;
         let tx = conn.unchecked_transaction()?;
@@ -2743,6 +2956,7 @@ impl TeamLoomStore {
         if matches!(eff_phase, SymphonyPhase::Prepare | SymphonyPhase::Join) {
             item.builder_actor_num = Some(holder_snap.team_id);
         }
+        item.claimed_at_ms = Some(now_ms);
         item.lease_expires_ms = Some(now_ms.saturating_add(lease_ms.max(1)));
 
         tx.execute(
@@ -2799,15 +3013,22 @@ impl TeamLoomStore {
             item.review_pool,
             eff_phase,
         );
+        let measured_ms = item
+            .claimed_at_ms
+            .map_or(elapsed_ms, |start| {
+                now_ms.saturating_sub(start).max(elapsed_ms)
+            })
+            .max(1);
         tx.execute(
             "UPDATE symphony_pools SET used_ms = used_ms + ?1 WHERE pool_num = ?2",
-            params![i64::try_from(elapsed_ms).unwrap_or(0), pool_num],
+            params![i64::try_from(measured_ms).unwrap_or(0), pool_num],
         )?;
 
         if let Some(next_p) = next_symphony_phase(item.is_pr_kind, eff_phase) {
             item.stored_phase = next_p;
             item.stage = SymphonyStage::Backlog;
             item.holder_team = None;
+            item.claimed_at_ms = None;
             item.lease_expires_ms = None;
             item.version = item.version.saturating_add(1);
         }
@@ -3118,6 +3339,7 @@ impl TeamLoomStore {
         let teams = self.list_seats(now_ms)?;
         let pr_circuits = self.list_pr_circuits()?;
         let kanban_sprints = self.list_kanban_sprints()?;
+        let laws = self.list_laws()?;
         let conn = self.lock_conn()?;
         let (leader_epoch, project_points, project_mode): (u64, u32, String) = conn.query_row(
             "SELECT leader_epoch, project_points, project_mode FROM meta WHERE id = 1",
@@ -3151,6 +3373,7 @@ impl TeamLoomStore {
             pr_circuits,
             kanban_sprints,
             symphony_issues,
+            laws,
             total_a2a_messages: u64::try_from(total_a2a).unwrap_or(0),
             unread_a2a_messages: u64::try_from(unread_a2a).unwrap_or(0),
         })
@@ -3538,10 +3761,76 @@ impl TeamLoomStore {
         .ok_or_else(|| TeamLoomError::NotFound(format!("PR #{pr_number} circuit not found")))
     }
 
+    fn sweep_task_deadline_tx(
+        conn: &Connection,
+        task_id: &str,
+        now_ms: u64,
+    ) -> Result<(), TeamLoomError> {
+        let row: Option<(String, Option<i64>, String)> = conn
+            .query_row(
+                "SELECT status, wait_until_ms, wait_signals_json FROM durable_tasks WHERE task_id = ?1",
+                params![task_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        if let Some((st, Some(until_i), sig_s)) = row {
+            let until = u64::try_from(until_i).unwrap_or(0);
+            if st == "sleeping" && now_ms >= until {
+                let sigs: Vec<(String, String)> = serde_json::from_str(&sig_s).unwrap_or_default();
+                for (sname, skey) in sigs {
+                    conn.execute(
+                        "INSERT INTO durable_signals (
+                            task_id, signal_name, signal_key, slot_state, payload_json, value_hash_u64, updated_ms
+                         ) VALUES (?1, ?2, ?3, 'expired', 'null', '1', ?4)
+                         ON CONFLICT(task_id, signal_name, signal_key) DO UPDATE SET
+                            slot_state = CASE WHEN slot_state = 'absent' THEN 'expired' ELSE slot_state END,
+                            updated_ms = excluded.updated_ms",
+                        params![
+                            task_id,
+                            sname,
+                            skey,
+                            i64::try_from(now_ms).unwrap_or(i64::MAX),
+                        ],
+                    )?;
+                }
+                conn.execute(
+                    "UPDATE durable_tasks
+                     SET status = 'runnable', wait_policy = NULL, wait_signals_json = '[]',
+                         wait_until_ms = NULL, last_wake_kind = 'deadline_expired', updated_ms = ?1
+                     WHERE task_id = ?2",
+                    params![i64::try_from(now_ms).unwrap_or(i64::MAX), task_id],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     fn load_durable_task_tx(
         conn: &Connection,
         task_id: &str,
     ) -> Result<DurableTaskRecord, TeamLoomError> {
+        let mut stmt = conn.prepare(
+            "SELECT signal_name, signal_key, slot_state, payload_json
+             FROM durable_signals WHERE task_id = ?1 ORDER BY updated_ms ASC",
+        )?;
+        let payloads: Vec<serde_json::Value> = stmt
+            .query_map(params![task_id], |r| {
+                let sn: String = r.get(0)?;
+                let sk: String = r.get(1)?;
+                let st: String = r.get(2)?;
+                let pj: String = r.get(3)?;
+                let val: serde_json::Value =
+                    serde_json::from_str(&pj).unwrap_or(serde_json::Value::Null);
+                Ok(serde_json::json!({
+                    "signal_name": sn,
+                    "signal_key": sk,
+                    "slot_state": st,
+                    "payload": val,
+                }))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+
         conn.query_row(
             "SELECT task_id, owner_team, status, restarts, restart_limit,
                     wait_policy, wait_signals_json, wait_until_ms, last_wake_kind, updated_ms
@@ -3561,6 +3850,7 @@ impl TeamLoomStore {
                     wait_signals: serde_json::from_str(&sig_s).unwrap_or_default(),
                     wait_until_ms: until_i.and_then(|v| u64::try_from(v).ok()),
                     last_wake_kind: r.get(8)?,
+                    signalled_payloads: payloads.clone(),
                     updated_ms: u64::try_from(upd_i).unwrap_or(0),
                 })
             },
@@ -3696,7 +3986,8 @@ fn parse_a2a_kind(raw: &str) -> Result<A2aMessageKind, TeamLoomError> {
         "result" | "review_verdict" => Ok(A2aMessageKind::Result),
         "progress" => Ok(A2aMessageKind::Progress),
         "ack" => Ok(A2aMessageKind::Ack),
-        "handoff" | "ratify" => Ok(A2aMessageKind::Decision),
+        "handoff" => Ok(A2aMessageKind::Handoff),
+        "ratify" => Ok(A2aMessageKind::Decision),
         other => Err(TeamLoomError::InvalidInput(format!(
             "unknown A2A message kind '{other}'"
         ))),

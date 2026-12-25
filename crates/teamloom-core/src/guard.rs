@@ -212,11 +212,23 @@ pub fn compute_verbatim_patch_id(diff_bytes: &[u8]) -> Result<(String, u64), Tea
         if let Ok(output) = child.wait_with_output() {
             if output.status.success() {
                 let text = String::from_utf8_lossy(&output.stdout);
-                if let Some(first_tok) = text.split_whitespace().next() {
-                    if is_valid_git_oid_bytes(first_tok.as_bytes()) {
-                        let id = nonzero_digest_u64(first_tok.as_bytes());
-                        return Ok((first_tok.to_string(), id));
+                let mut commit_patch_ids = Vec::new();
+                for line in text.lines() {
+                    if let Some(first_tok) = line.split_whitespace().next() {
+                        if is_valid_git_oid_bytes(first_tok.as_bytes()) {
+                            commit_patch_ids.push(first_tok.to_string());
+                        }
                     }
+                }
+                if commit_patch_ids.len() == 1 {
+                    let single = &commit_patch_ids[0];
+                    let id = nonzero_digest_u64(single.as_bytes());
+                    return Ok((single.clone(), id));
+                } else if commit_patch_ids.len() > 1 {
+                    let joined = commit_patch_ids.join("\n");
+                    let series_hex = sha256_hex(joined.as_bytes())[..40].to_string();
+                    let id = nonzero_digest_u64(series_hex.as_bytes());
+                    return Ok((series_hex, id));
                 }
             }
         }

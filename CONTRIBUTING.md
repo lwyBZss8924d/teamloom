@@ -86,7 +86,7 @@ cargo test-all
 
 ## 3. Open-Source Hygiene & Security Rules
 
-- Never commit private workstation hostnames, internal LAN IPs, local volume paths, personal emails, session UUIDs, API keys, `.env` files, or secret manager URIs (`op://...`).
+- Never commit private workstation hostnames, internal LAN IPs, local volume paths, personal emails, session UUIDs, API keys, `.env` files, or secret manager URIs.
 - Keep examples and tests 100% self-contained using generic identifiers (`workstation`, `worker-01`, `example-project`).
 
 ---

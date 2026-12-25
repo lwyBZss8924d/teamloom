@@ -145,13 +145,22 @@ pub fn derive_pr_symphony_phase(
             ==> view == SymphonyPhase::Lab,
         (work_phase != SymphonyPhase::Prepare
             && work_phase != SymphonyPhase::Join
+            && (circuit.status == CircuitStatus::TrippedGateLoop
+                || circuit.status == CircuitStatus::Abandoned))
+            ==> view == SymphonyPhase::Review,
+        (work_phase != SymphonyPhase::Prepare
+            && work_phase != SymphonyPhase::Join
             && circuit.status != CircuitStatus::Merged
+            && circuit.status != CircuitStatus::TrippedGateLoop
+            && circuit.status != CircuitStatus::Abandoned
             && !(crate::circuit::verifier_gate_satisfied_spec(circuit)
                 && circuit.delivery_verdict == GateVerdict::Pass))
             ==> view == SymphonyPhase::Review,
         (work_phase != SymphonyPhase::Prepare
             && work_phase != SymphonyPhase::Join
             && circuit.status != CircuitStatus::Merged
+            && circuit.status != CircuitStatus::TrippedGateLoop
+            && circuit.status != CircuitStatus::Abandoned
             && crate::circuit::verifier_gate_satisfied_spec(circuit)
             && circuit.delivery_verdict == GateVerdict::Pass
             && circuit.ci_state != CiState::Success)
@@ -159,6 +168,8 @@ pub fn derive_pr_symphony_phase(
         (work_phase != SymphonyPhase::Prepare
             && work_phase != SymphonyPhase::Join
             && circuit.status != CircuitStatus::Merged
+            && circuit.status != CircuitStatus::TrippedGateLoop
+            && circuit.status != CircuitStatus::Abandoned
             && crate::circuit::verifier_gate_satisfied_spec(circuit)
             && circuit.delivery_verdict == GateVerdict::Pass
             && circuit.ci_state == CiState::Success)
@@ -173,6 +184,10 @@ pub fn derive_pr_symphony_phase(
                 } else {
                     SymphonyPhase::Lab
                 }
+            } else if circuit.status == CircuitStatus::TrippedGateLoop
+                || circuit.status == CircuitStatus::Abandoned
+            {
+                SymphonyPhase::Review
             } else {
                 let ver_ok = circuit.verifier_verdict == GateVerdict::Pass
                     || (circuit.verifier_verdict == GateVerdict::Hold

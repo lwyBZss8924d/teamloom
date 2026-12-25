@@ -59,6 +59,9 @@ pub struct SymphonyWorkItem {
     pub builder_actor_num: Option<u32>,
     /// Lease expiration epoch timestamp in milliseconds.
     pub lease_expires_ms: Option<u64>,
+    /// Server-recorded claim start timestamp in milliseconds for wall-clock budget accounting.
+    #[serde(default)]
+    pub claimed_at_ms: Option<u64>,
     /// Upstream `issue_id` dependencies that must reach `Accepted` before dispatch.
     pub dependencies: Vec<String>,
     /// Whether points are currently credited.
@@ -127,6 +130,15 @@ pub struct KanbanCard {
     pub blocker: Option<String>,
     /// Completion UTC timestamp in ms (retained/stamped ONLY while `state == Done`).
     pub done_at_ms: Option<u64>,
+    /// Optional story-point estimate for Scrum velocity tracking.
+    #[serde(default)]
+    pub points: Option<u32>,
+    /// Optional concise delivery/verification summary shown in the Kanban viewer.
+    #[serde(default)]
+    pub result_summary: Option<String>,
+    /// Optional evidence artifact locator.
+    #[serde(default)]
+    pub evidence_ref: Option<String>,
 }
 
 /// Compare-and-set Scrum Kanban sprint board.
@@ -134,6 +146,9 @@ pub struct KanbanCard {
 pub struct KanbanSprint {
     /// Scope or sprint identifier (e.g. `"SPRINT-01"`).
     pub scope: String,
+    /// Optional human-readable sprint title.
+    #[serde(default)]
+    pub sprint_name: Option<String>,
     /// Monotonic CAS version (`0` before first commit, `1..` thereafter).
     pub version: u64,
     /// Ordered map of cards in this sprint.
@@ -197,6 +212,7 @@ pub fn apply_kanban_mutation(
 
     let sprint = KanbanSprint {
         scope: scope.to_string(),
+        sprint_name: current.and_then(|s| s.sprint_name.clone()),
         version: next_seq,
         cards: merged,
         updated_ms: now_ms,

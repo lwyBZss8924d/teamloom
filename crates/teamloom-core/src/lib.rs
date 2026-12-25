@@ -8,8 +8,8 @@ pub mod store;
 
 pub use error::TeamLoomError;
 pub use runtime::{
-    build_cli_launch_command, build_wake_notice, ClientKind, DaemonLaunchSpec, HostTransport,
-    MultiplexerKind, RuntimeController,
+    build_cli_launch_command, build_cli_launch_command_with_policy, build_wake_notice, ClientKind,
+    DaemonLaunchSpec, HostTransport, MultiplexerKind, RuntimeController,
 };
 pub use sdk::{durable_step, dynamic_teamwork, pm_scrum, DynamicTeamworkPlan, ScrumCycleReport};
 pub use store::TeamLoomStore;

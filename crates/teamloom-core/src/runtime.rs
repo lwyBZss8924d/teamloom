@@ -100,8 +100,17 @@ pub fn shell_single_quote(arg: &str) -> String {
     format!("'{}'", arg.replace('\'', "'\\''"))
 }
 
-/// Construct the canonical non-interactive/daemon CLI invocation for `spec`.
+/// Construct the canonical CLI invocation for `spec` with permission prompts preserved (`O7`).
 pub fn build_cli_launch_command(spec: &DaemonLaunchSpec) -> Result<String, TeamLoomError> {
+    build_cli_launch_command_with_policy(spec, false)
+}
+
+/// Construct the canonical CLI invocation for `spec`, enabling permission-bypass flags ONLY when
+/// explicitly authorized by operator configuration (`allow_permission_bypass == true`).
+pub fn build_cli_launch_command_with_policy(
+    spec: &DaemonLaunchSpec,
+    allow_permission_bypass: bool,
+) -> Result<String, TeamLoomError> {
     validate_identifier("team_name", &spec.team_name)?;
     if let Some(sid) = &spec.session_id {
         validate_identifier("session_id", sid)?;
@@ -113,46 +122,57 @@ pub fn build_cli_launch_command(spec: &DaemonLaunchSpec) -> Result<String, TeamL
     let cd_prefix = format!("cd {} && ", shell_single_quote(&spec.worktree_dir));
     let cmd = match spec.client {
         ClientKind::Claude => {
+            let perm = if allow_permission_bypass {
+                " --dangerously-skip-permissions"
+            } else {
+                ""
+            };
             let sid_flag = match &spec.session_id {
                 Some(sid) => format!(" --session-id {}", shell_single_quote(sid)),
                 None => String::new(),
             };
             format!(
                 "{cd_prefix}CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1 claude --model opus-5.6 \
-                 --effort max --dangerously-skip-permissions \
+                 --effort max{perm} \
                  --settings '{{\"ultracode\":true}}' \
                  --exclude-dynamic-system-prompt-sections{sid_flag}"
             )
         }
         ClientKind::Agy => {
+            let perm = if allow_permission_bypass {
+                " --dangerously-skip-permissions"
+            } else {
+                ""
+            };
             let conv_flag = match &spec.session_id {
                 Some(sid) => format!(" --conversation {}", shell_single_quote(sid)),
                 None => String::new(),
             };
-            format!(
-                "{cd_prefix}agy --model gemini-4-carbon --effort high \
-                 --dangerously-skip-permissions{conv_flag}"
-            )
+            format!("{cd_prefix}agy --model gemini-4-carbon --effort high{perm}{conv_flag}")
         }
         ClientKind::Codex => {
+            let perm = if allow_permission_bypass {
+                " --dangerously-bypass-approvals-and-sandbox"
+            } else {
+                ""
+            };
             let resume_flag = match &spec.session_id {
                 Some(sid) => format!(" --conversation {}", shell_single_quote(sid)),
                 None => String::new(),
             };
-            format!(
-                "{cd_prefix}codex --model gpt-6.3-astra --effort max \
-                 --dangerously-bypass-approvals-and-sandbox{resume_flag}"
-            )
+            format!("{cd_prefix}codex --model gpt-6.3-astra --effort max{perm}{resume_flag}")
         }
         ClientKind::CodexTest => {
+            let perm = if allow_permission_bypass {
+                " --dangerously-bypass-approvals-and-sandbox"
+            } else {
+                ""
+            };
             let resume_flag = match &spec.session_id {
                 Some(sid) => format!(" --conversation {}", shell_single_quote(sid)),
                 None => String::new(),
             };
-            format!(
-                "{cd_prefix}codex-test --model gpt-6.3-astra --effort max \
-                 --dangerously-bypass-approvals-and-sandbox{resume_flag}"
-            )
+            format!("{cd_prefix}codex-test --model gpt-6.3-astra --effort max{perm}{resume_flag}")
         }
         ClientKind::CodexCloud => {
             let env_flag = match &spec.cloud_env {

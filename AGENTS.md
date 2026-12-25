@@ -40,4 +40,4 @@ If modifying [`plugins/tern-teamloom`](plugins/tern-teamloom) on a host with `te
 
 ## 3. Strict Public Open-Source Boundary
 
-`teamloom` is a standalone open-source repository. Never commit private project names, internal LAN IP addresses, workstation usernames/paths, session IDs, or secret references (`op://`, `ghp_`, `github_pat_`, `sk-`, PEM keys). `crates/teamloom-core/tests/hygiene_zero_leak.rs` enforces this automatically on every `cargo test-all` run.
+`teamloom` is a standalone open-source repository. Never commit private project names, internal LAN IP addresses, workstation usernames/paths, session IDs, or secret manager URIs, personal access tokens, provider API keys, or PEM keys. `crates/teamloom-core/tests/hygiene_zero_leak.rs` enforces this automatically on every `cargo test-all` run.

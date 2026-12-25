@@ -25,6 +25,6 @@ Instead of maintaining duplicate `Review / Ci / Merge` state machines across Sym
 
 ## 3. Duplex A2A Queue & Durable Signal/Replay Engine
 
-- **English-Only Autonomous Envelopes & Secret Guard**: Rejects CJK text in autonomous agent envelopes, ASCII/C1 control and bidi spoofing characters, CLI-flag-like identifiers, path traversal, and credential patterns (`op://`, `github_pat_`, `gh[pousr]_`, `sk-`, `AKIA*`, PEM private keys, JWTs).
+- **English-Only Autonomous Envelopes & Secret Guard**: Rejects CJK text in autonomous agent envelopes, ASCII/C1 control and bidi spoofing characters, CLI-flag-like identifiers, path traversal, and credential patterns (1Password secret URIs, GitHub personal access tokens, provider API secret keys, AWS access key IDs, PEM private keys, and JWT bearer tokens).
 - **Role-Seat & Direct-Team Addressing**: Messages addressed to `pm-header` or `pm-pair` follow seat handoffs without mutating the immutable `envelope_sha256`. `Dispatch` messages can only be settled by a `Result` or `Decision` reply—never by a pure `Ack` or `Progress` update.
 - **Durable Signals & Replay Journal**: Synthesizes `@earendil-works/pi-durable` early-signal buffering, single-use signal keys, payload-mismatch conflict detection, `restart_limit` fault breaking, and `args_hash_u64` deterministic Code-Mode step replay.

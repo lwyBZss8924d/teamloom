@@ -131,6 +131,7 @@ pub enum CircuitError {
     UnauthorizedMergeRequester,
     UnauthorizedAbandon,
     MissingJudgeRationale,
+    NoStandingObjectionToAccept,
     JudgeGrantBudgetExhausted,
     Law04ActorCollision,
     CircuitTrippedOrClosed,
@@ -630,7 +631,10 @@ pub fn step_record_review(
             && res->Ok_0.state.max_judge_grants == prior.max_judge_grants
             && res->Ok_0.state.ci_state == prior.ci_state
             && res->Ok_0.state.override_objection_granted == prior.override_objection_granted
-            && res->Ok_0.state.residual_accepted_patch_id == prior.residual_accepted_patch_id
+            && ((!is_delivery_gate && verdict == GateVerdict::Hold)
+                ==> res->Ok_0.state.residual_accepted_patch_id is None)
+            && (!(!is_delivery_gate && verdict == GateVerdict::Hold)
+                ==> res->Ok_0.state.residual_accepted_patch_id == prior.residual_accepted_patch_id)
             && (!is_delivery_gate ==> (
                 res->Ok_0.state.verifier_verdict == verdict
                 && res->Ok_0.state.delivery_verdict == prior.delivery_verdict
@@ -755,6 +759,12 @@ pub fn step_record_review(
         CircuitStatus::Open
     };
 
+    let next_residual = if !is_delivery_gate && verdict == GateVerdict::Hold {
+        None
+    } else {
+        prior.residual_accepted_patch_id
+    };
+
     Ok(CircuitOutcome {
         state: CircuitState {
             objection_count: next_objections,
@@ -764,6 +774,7 @@ pub fn step_record_review(
             verifier_verdict: next_ver_verdict,
             delivery_team: next_del_team,
             delivery_verdict: next_del_verdict,
+            residual_accepted_patch_id: next_residual,
             ..prior
         },
         tripped_now: tripped,
@@ -876,11 +887,27 @@ pub fn step_judge_accept_residuals(
             )
             && has_rationale
             && target_patch_id == prior.patch_id
+            && prior.verifier_verdict != GateVerdict::Hold)
+            ==> res == Err(CircuitError::NoStandingObjectionToAccept),
+        (prior.status != CircuitStatus::Merged
+            && prior.status != CircuitStatus::Abandoned
+            && is_authorized_judge_or_operator(
+                caller_team,
+                caller_role,
+                prior.owner_team,
+                active_pm_header,
+                prior.verifier_team,
+                prior.delivery_team,
+            )
+            && has_rationale
+            && target_patch_id == prior.patch_id
+            && prior.verifier_verdict == GateVerdict::Hold
             && prior.judge_grants_used < prior.max_judge_grants)
             ==> (res is Ok),
         (res is Ok) ==> (
             has_rationale
             && target_patch_id == prior.patch_id
+            && prior.verifier_verdict == GateVerdict::Hold
             && prior.judge_grants_used < prior.max_judge_grants
             && res->Ok_0.state.head_id == prior.head_id
             && res->Ok_0.state.patch_id == prior.patch_id
@@ -918,6 +945,9 @@ pub fn step_judge_accept_residuals(
     }
     if target_patch_id != prior.patch_id {
         return Err(CircuitError::StalePatchTarget);
+    }
+    if prior.verifier_verdict != GateVerdict::Hold {
+        return Err(CircuitError::NoStandingObjectionToAccept);
     }
     if prior.judge_grants_used >= prior.max_judge_grants {
         return Err(CircuitError::JudgeGrantBudgetExhausted);
