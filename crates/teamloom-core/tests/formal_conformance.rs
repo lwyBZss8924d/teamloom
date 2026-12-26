@@ -1417,6 +1417,51 @@ fn merge_attempt_is_unique_durable_and_bound_to_the_current_tip() {
                 .expect("review");
         }
     }
+    let strict = store.clone().require_review_session(true);
+    let patch = strict
+        .list_pr_circuits()
+        .expect("list")
+        .into_iter()
+        .find(|r| r.pr_number == 502)
+        .expect("known")
+        .patch_hash;
+    let review = |sid| {
+        strict.record_session_review(
+            502,
+            false,
+            "verifier-01",
+            &patch,
+            "pass",
+            Some(&"ab".repeat(32)),
+            sid,
+            1050,
+        )
+    };
+    assert!(review(None).is_err());
+    assert!(review(Some("current")).is_err());
+    strict
+        .upsert_seat(
+            "verifier-01",
+            "pr-verifier",
+            "host-b",
+            "claude",
+            Some("current"),
+            None,
+            None,
+            "active",
+            None,
+            None,
+            None,
+            1040,
+        )
+        .expect("bind seat");
+    assert!(review(Some("expired")).is_err());
+    review(Some("current")).expect("bound");
+    assert!(strict
+        .list_audit_events(0, 100)
+        .expect("events")
+        .iter()
+        .any(|e| e.detail["session_id"] == "current" && e.detail["action"] == "record_pr_review"));
     let events = store.list_audit_events(0, 100).expect("before");
     assert!(store
         .check_merge_readiness(501, header, false, 1100)

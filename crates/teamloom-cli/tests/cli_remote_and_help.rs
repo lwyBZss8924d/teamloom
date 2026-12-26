@@ -667,6 +667,9 @@ fn bare_repository_pins_verbatim_patch_across_rebased_heads() {
         cmd.extend_from_slice(extra);
         invoke(&cmd)
     };
+    let behind = sync(&first, &["--target-tip-sha", &new_base]);
+    assert_eq!(behind["base_sha"], base, "{behind}");
+    assert_eq!(behind["verifier_verdict"], "pass");
     let matching = sync(&rebased, &["--diff-file", "old.diff"]);
     assert_eq!(matching["verifier_verdict"], "pass", "{matching}");
     assert_eq!(matching["patch_hash"], patch);

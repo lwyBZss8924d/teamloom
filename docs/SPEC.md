@@ -50,6 +50,14 @@ installs. The operator cannot sign a review, send a message or acknowledge one f
 An existing reviewer may withdraw approval with a HOLD after changing roles. The service
 checks both live review roles again before granting a permit.
 
+Each control plane tracks one target branch. Report a target movement using
+`scrum observe-target --target-tip-sha SHA` (HTTP `POST /api/scrum/observe-target` with
+`target_tip_sha`) or add `--target-tip-sha` to `sync-head` for a single transactional update.
+Only these explicit observations and recorded merges advance the target in audit order.
+A PR base alone never moves it. GitHub reconciliation reports the target and uses the
+bare mirror's merge base to distinguish a behind head from one containing the tip.
+A stale PR keeps its review history and needs a current base before merging.
+
 For GitHub, point a trusted reporter at the repository corresponding to the server's
 pre-populated bare mirror. Run `teamloom scrum reconcile --repo OWNER/NAME --pr NUMBER`
 after a push, review, CI update or merge. This invokes [gh api](https://cli.github.com/manual/gh_api)
@@ -144,3 +152,18 @@ Use `teamloom retro` to compare linked waves. The elapsed times end at the
 first recorded observation. Initial repository attestation is excluded from
 patch reuse. Global and per-sprint denominators are separate. Counts describe
 recorded events and cannot independently certify compliance with a playbook.
+
+### Native sessions and passive notifications
+
+Enable `server --require-review-session` for persistent teams. When starting
+or replacing a reviewer, register the observed native session on the seat.
+Pass it to `scrum review --session-id` or set `TEAMLOOM_SESSION_ID` for that
+request. A mismatch is always refused. The audit records the supplied session
+within the same transaction. This links a verdict to a seat's declaration.
+It cannot authenticate an individual process using a shared credential.
+Historical entries retain their original evidence.
+
+For a busy worker, `teamloom a2a notice` returns up to twenty unread sequence
+numbers for the authenticated seat without leasing anything. A trusted local
+hook may show those numbers on the next turn. Fetch the corresponding inbox
+items deliberately. Hook failure should leave ongoing work undisturbed.

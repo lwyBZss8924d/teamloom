@@ -132,6 +132,34 @@ async fn http_auth_symphony_single_truth_pipeline_kanban_cas_and_board_pairing()
     .await;
     assert_eq!(st_spoof, StatusCode::FORBIDDEN);
 
+    let (st, receipt) = send_json(&app,Method::POST,"/api/a2a/send",Some("tok-h1"),None,
+        Some(serde_json::json!({"from_team":"header-1","to_team":"builder-1","kind":"progress","subject":"Private","body_en":"Private text.","attachments":[],"ttl_ms":60000,"request_wake":false}))).await;
+    assert_eq!(st, StatusCode::OK);
+    for _ in 0..2 {
+        let (st, notice) = send_json(
+            &app,
+            Method::GET,
+            "/api/a2a/notice",
+            Some("tok-b1"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(receipt["seq"].is_u64());
+        assert_eq!(notice, serde_json::json!([receipt["seq"]]));
+    }
+    let (_, other) = send_json(
+        &app,
+        Method::GET,
+        "/api/a2a/notice",
+        Some("tok-v1"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(other, serde_json::json!([]));
+
     // 4. Parse `WORKFLOW.md` policy and verify isolated worktree confinement.
     let wf = WorkflowPolicy::parse(
         "---\nproject: demo-proj\nmode: active_build\nworktree_root: lanes\n---\nWork on {{ issue_id }}",
@@ -456,6 +484,26 @@ async fn http_auth_symphony_single_truth_pipeline_kanban_cas_and_board_pairing()
     .await;
     assert_eq!(st_board_ok, StatusCode::OK);
     assert!(!board_state.to_string().contains("private-archive"));
+    let (group, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/kanban/project",
+        Some("operator-master-token"),
+        None,
+        Some(serde_json::json!({"project":"visible","scopes":["SPRINT-A"], "freeze":false})),
+    )
+    .await;
+    assert_eq!(group, StatusCode::OK);
+    let (_, scoped) = send_json(
+        &app,
+        Method::GET,
+        "/api/board/state?project=visible",
+        None,
+        Some(&format!("teamloom_board={board_tok}")),
+        None,
+    )
+    .await;
+    assert_eq!(scoped["retro"]["overall"]["merged"], 1);
     let (status, retro) =
         send_json(&app, Method::GET, "/api/retro", Some("tok-h1"), None, None).await;
     assert_eq!(status, StatusCode::OK);

@@ -12,7 +12,7 @@ cargo verus focus -p teamloom-formal --fwd-verus-args-to roots -- --no-cheating
 2. **Non-Vacuity Reachability Witnesses**: `witness_circuit_reachable_states` and `witness_emergency_handoff_non_vacuous` construct concrete execution traces inside Verus reaching `Open`, `Remediating`, alternating-patch `TrippedGateLoop`, `JudgeAcceptResiduals`, `Conforming` merge, `Abandoned`, and emergency `PmPair`-initiated third-seat handoffs.
 3. **Adversarial Mutation Negative Controls**: Removing any critical guard (`round_has_objection` reset on patch change, owner self-merge guard, alphanumeric first identifier byte, `PmPair` self-promotion guard, or Symphony distinct-reviewer guard) fails Verus verification (`exit = 101`).
 
-## Verified Modules & Properties (`156 verified, 0 errors`)
+## Verified Modules & Properties (`158 verified, 0 errors`)
 
 | Module | Safety & Liveness Obligations Proved |
 |---|---|
@@ -27,5 +27,5 @@ cargo verus focus -p teamloom-formal --fwd-verus-args-to roots -- --no-cheating
 | `journal.rs` | `T8`, `C7`, `N10`: deterministic `args_hash` Code-Mode replay journal (`Miss | HitCached | DivergenceConflict`), bilateral `pm-header` + `pm-pair` monotonic law ratification, and absorbing terminal `teamwork_runs`. |
 | `permit.rs` | Exclusive pending merge, stale base rejection, exact failed-attempt release and observed conformity. |
 | `planning.rs` | Dependency readiness, capacity and bounded admission. |
-| `repository.rs` | Initial attestation, role eligibility and publication failure decisions. |
+| `repository.rs` | Initial attestation, session matching, role eligibility and publication failure decisions. |
 | `resources.rs` | Resource protection while a referencing card remains open. |

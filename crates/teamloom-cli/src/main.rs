@@ -94,6 +94,9 @@ enum Commands {
         /// Reject unpinned operator mutations; seat requests keep their existing authorization.
         #[arg(long, env = "TEAMLOOM_REQUIRE_OPERATOR_EPOCH")]
         require_operator_epoch: bool,
+        /// Require a matching native seat session when recording reviews.
+        #[arg(long)]
+        require_review_session: bool,
         /// Opt in to draft-safe Tern delivery and recovery using a trusted JSON route list.
         #[arg(long)]
         wake_config: Option<PathBuf>,
@@ -244,6 +247,8 @@ enum SwarmAction {
 
 #[derive(Subcommand)]
 enum A2aAction {
+    /// Print up to twenty unread sequence numbers. No lease or message text.
+    Notice,
     /// Enqueue a validated English-only Duplex A2A envelope (`--body-file` prevents shell expansion).
     Send {
         #[arg(long)]
@@ -349,10 +354,18 @@ enum ScrumAction {
         #[arg(long)]
         permit_id: Option<String>,
     },
+    /// Report the current repository target branch independently of any PR.
+    ObserveTarget {
+        #[arg(long)]
+        target_tip_sha: String,
+    },
     /// Synchronize observed PR head, base, and diff (operator / repo-sync).
     SyncHead {
         #[arg(long)]
         pr: u32,
+        /// Also report the authoritative target, independently of this PR's tested base.
+        #[arg(long)]
+        target_tip_sha: Option<String>,
         #[arg(long)]
         head_sha: String,
         #[arg(long)]
@@ -380,6 +393,9 @@ enum ScrumAction {
         verifier: bool,
         #[arg(long)]
         reviewer: String,
+        /// Observed native identity of the current reviewer.
+        #[arg(long, env = "TEAMLOOM_SESSION_ID", hide_env_values = true)]
+        session_id: Option<String>,
         #[arg(long)]
         patch_hash: String,
         #[arg(long)]
@@ -667,6 +683,7 @@ async fn run() -> Result<(), TeamLoomError> {
             board_host,
             require_existing,
             require_operator_epoch,
+            require_review_session,
             wake_config,
             repository_token,
         } => {
@@ -685,7 +702,9 @@ async fn run() -> Result<(), TeamLoomError> {
                     "existing ledger required".into(),
                 ));
             }
-            let mut store = open_store()?.require_operator_epoch(require_operator_epoch);
+            let mut store = open_store()?
+                .require_operator_epoch(require_operator_epoch)
+                .require_review_session(require_review_session);
             if let Some(token) = repository_token {
                 store = store.with_repository_token(&token)?;
             }
@@ -931,6 +950,11 @@ async fn dispatch_via_service(
                     .call("POST", "/api/a2a/send", token, Some(&val))
                     .await
             }
+            A2aAction::Notice => {
+                let value = backend.call("GET","/api/a2a/notice", token,None).await?;
+                let seq:Vec<u64> = serde_json::from_value(value).map_err(|_| TeamLoomError::InvalidInput("invalid notice".into()))?;
+                Ok(json!(seq))
+            }
             A2aAction::Inbox {
                 team,
                 unread,
@@ -1031,8 +1055,19 @@ async fn dispatch_via_service(
                 publish,
                 permit_id,
             } => reconcile::run(backend, token, &repo, pr, publish, permit_id.as_deref()).await,
+            ScrumAction::ObserveTarget { target_tip_sha } => {
+                backend
+                    .call(
+                        "POST",
+                        "/api/scrum/observe-target",
+                        token,
+                        Some(&json!({"target_tip_sha":target_tip_sha})),
+                    )
+                    .await
+            }
             ScrumAction::SyncHead {
                 pr,
+                target_tip_sha,
                 head_sha,
                 base_sha,
                 diff_file,
@@ -1050,6 +1085,7 @@ async fn dispatch_via_service(
                             "pr_number": pr,
                             "new_head_sha": head_sha,
                             "new_base_sha": base_sha,
+                            "target_tip_sha": target_tip_sha,
                             "diff_text": diff_text,
                         })),
                     )
@@ -1078,6 +1114,7 @@ async fn dispatch_via_service(
                 delivery,
                 verifier: _,
                 reviewer,
+                session_id,
                 patch_hash,
                 verdict,
                 report,
@@ -1102,6 +1139,7 @@ async fn dispatch_via_service(
                             "pr_number": pr,
                             "is_delivery_gate": delivery,
                             "reviewer_team": reviewer,
+                            "session_id":session_id,
                             "target_patch_hash": patch_hash,
                             "verdict": verdict,
                             "report": digest,

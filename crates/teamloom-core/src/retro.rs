@@ -39,6 +39,9 @@ pub struct Retro {
     pub overall: Wave,
     /// Aggregates for linked cards by sprint scope.
     pub sprints: BTreeMap<String, Wave>,
+    /// De-duplicated totals across all sprints of each project.
+    #[serde(default)]
+    pub projects: BTreeMap<String, Wave>,
 }
 
 impl Retro {
@@ -46,6 +49,7 @@ impl Retro {
         db: &Connection,
         circuits: &[PrCircuitRecord],
         sprints: &[KanbanSprint],
+        projects: &[crate::store::KanbanProject],
     ) -> Result<Self, TeamLoomError> {
         let mut query = db.prepare(
             "WITH history AS (
@@ -121,6 +125,11 @@ impl Retro {
             };
             add(&mut result.overall);
             if let Some(scopes) = links.get(&pr.pr_number) {
+                for project in projects {
+                    if scopes.iter().any(|scope| project.scopes.contains(*scope)) {
+                        add(result.projects.entry(project.project.clone()).or_default());
+                    }
+                }
                 for &scope in scopes {
                     add(result.sprints.entry(scope.to_owned()).or_default());
                 }

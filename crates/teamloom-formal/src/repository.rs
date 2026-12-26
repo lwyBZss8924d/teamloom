@@ -93,6 +93,15 @@ pub fn evidence_current(head: bool, base: bool, patch: bool) -> (ok: bool)
     head && base && patch
 }
 
+/// Legacy circuits without a target observation still require their own trusted PR sync.
+/// Once the repository reports a tip, the PR's tested base must match it exactly.
+pub fn target_matches(observed: bool, same_base: bool) -> (ok: bool)
+    ensures
+        ok == (!observed || same_base),
+{
+    !observed || same_base
+}
+
 /// The optional repository-host status fails on an outstanding HOLD or tripped circuit.
 pub fn publication_fails(tripped: bool, verifier_hold: bool, waived: bool, delivery_hold: bool) -> (fail: bool)
     ensures
@@ -101,12 +110,22 @@ pub fn publication_fails(tripped: bool, verifier_hold: bool, waived: bool, deliv
     tripped || (verifier_hold && !waived) || delivery_hold
 }
 
+/// A supplied identity is checked even outside strict session mode.
+pub fn session_matches(required: bool, supplied: bool, registered_match: bool) -> (ok: bool)
+    ensures
+        ok == ((supplied && registered_match) || (!supplied && !required)),
+{
+    if supplied { registered_match } else { !required }
+}
+
 /// Non-vacuity witnesses include a valid registration, both credential routes, and a late HOLD.
 pub fn witness_repository_inputs() -> (ok: bool)
     ensures
         ok,
 {
-    can_register(ActorRole::PmHeader, 1, 1, 2, ActorRole::Builder)
+    session_matches(true, true, true) && !session_matches(true, false, true)
+        && !session_matches(true, true, false) && !session_matches(false, true, false)
+        && can_register(ActorRole::PmHeader, 1, 1, 2, ActorRole::Builder)
         && !can_register(ActorRole::PrVerifier, 3, 1, 2, ActorRole::Builder)
         && repository_authorized(true, true, false) && repository_authorized(false, false, true)
         && !repository_authorized(true, false, true)
@@ -116,6 +135,8 @@ pub fn witness_repository_inputs() -> (ok: bool)
         && !may_review(ActorRole::Builder, false, true, GateVerdict::Pass, Some(3), 3)
         && roles_current(ActorRole::PrVerifier, ActorRole::DeliveryReviewer)
         && evidence_current(true, true, true) && !evidence_current(false, true, true)
+        && target_matches(false, false) && target_matches(true, true)
+        && !target_matches(true, false)
         && publication_fails(false, true, false, false)
         && !publication_fails(false, true, true, false)
 }

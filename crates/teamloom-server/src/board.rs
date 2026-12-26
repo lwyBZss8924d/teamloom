@@ -65,7 +65,8 @@ pub(super) fn snapshot(
         snap.schedule.pools.clear();
         snap.schedule.next = None;
         snap.retro.sprints.retain(|scope, _| in_scope(scope));
-        snap.retro.overall = Default::default();
+        snap.retro.overall = snap.retro.projects.remove(project).unwrap_or_default();
+        snap.retro.projects.clear();
         snap.pr_circuits.retain(|pr| prs.contains(&pr.pr_number));
         snap.symphony_issues
             .retain(|(issue, _)| issue.linked_pr.is_some_and(|pr| prs.contains(&pr)));

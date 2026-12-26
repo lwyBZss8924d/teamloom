@@ -140,6 +140,7 @@ pub fn build_router_with_board_policy(
         .route("/api/swarm/handoff", post(handle_handoff))
         .route("/api/a2a/send", post(handle_a2a_send))
         .route("/api/a2a/inbox", get(handle_a2a_inbox))
+        .route("/api/a2a/notice", get(handle_notice))
         .route("/api/a2a/ack", post(handle_a2a_ack))
         .route(
             "/api/workspace/artifacts",
@@ -150,6 +151,7 @@ pub fn build_router_with_board_policy(
             get(handle_list_circuits).post(handle_register_circuit),
         )
         .route("/api/scrum/sync-head", post(handle_sync_head))
+        .route("/api/scrum/observe-target", post(handle_observe_target))
         .route("/api/scrum/ci", post(handle_record_ci))
         .route("/api/scrum/review", post(handle_record_review))
         .route("/api/scrum/judge-grant", post(handle_judge_grant))
@@ -534,6 +536,19 @@ struct InboxQuery {
     limit: Option<usize>,
 }
 
+// A hook can see only its own pending sequence numbers. No lease and no message text.
+async fn handle_notice(state: AppState, headers: HeaderMap) -> Result<impl IntoResponse, ApiError> {
+    let caller = require_bearer(&state, &headers)?;
+    let team = caller
+        .bound_team_name
+        .as_deref()
+        .ok_or_else(|| TeamLoomError::Forbidden("seat required".into()))?;
+    let mails = state
+        .store
+        .pull_inbox(team, true, None, 20, now_epoch_ms())?;
+    Ok(Json(mails.into_iter().map(|m| m.seq).collect::<Vec<_>>()))
+}
+
 async fn handle_a2a_inbox(
     state: AppState,
     headers: HeaderMap,
@@ -574,9 +589,11 @@ async fn handle_a2a_ack(
 ) -> Result<impl IntoResponse, ApiError> {
     let caller = require_bearer(&state, &headers)?;
     require_own_seat(&state, &caller, &req.actor_team)?;
-    let rec = state
-        .store
-        .ack_a2a(&req.msg_id, &req.actor_team, now_epoch_ms())?;
+    let rec = state.store.with_audit_caller(&caller).ack_a2a(
+        &req.msg_id,
+        &req.actor_team,
+        now_epoch_ms(),
+    )?;
     Ok(Json(rec))
 }
 
@@ -591,9 +608,10 @@ async fn handle_artifact_put(
     headers: HeaderMap,
     Json(req): Json<ArtifactPutReq>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _caller = require_bearer(&state, &headers)?;
+    let caller = require_bearer(&state, &headers)?;
     let att = state
         .store
+        .with_audit_caller(&caller)
         .put_shared_artifact(&req.rel_path, req.content_utf8.as_bytes())?;
     Ok(Json(att))
 }
@@ -699,10 +717,28 @@ async fn handle_list_circuits(
 }
 
 #[derive(Deserialize)]
+struct TargetReq {
+    target_tip_sha: String,
+}
+
+async fn handle_observe_target(
+    state: AppState,
+    headers: HeaderMap,
+    Json(req): Json<TargetReq>,
+) -> Result<impl IntoResponse, ApiError> {
+    let repository = require_repository(&state, &headers, "observe-target")?;
+    repository.observe_target(&req.target_tip_sha, now_epoch_ms())?;
+    Ok(Json(
+        serde_json::json!({"target_tip_sha":req.target_tip_sha}),
+    ))
+}
+
+#[derive(Deserialize)]
 struct SyncHeadReq {
     pr_number: u32,
     new_head_sha: String,
     new_base_sha: String,
+    target_tip_sha: Option<String>,
     #[serde(default)]
     diff_text: String,
 }
@@ -713,12 +749,13 @@ async fn handle_sync_head(
     Json(req): Json<SyncHeadReq>,
 ) -> Result<impl IntoResponse, ApiError> {
     let repository = require_repository(&state, &headers, "sync-head")?;
-    let rec = repository.sync_pr_head(
+    let rec = repository.sync_pr_head_with_target(
         req.pr_number,
         &req.new_head_sha,
         &req.new_base_sha,
         req.diff_text.as_bytes(),
         now_epoch_ms(),
+        req.target_tip_sha.as_deref(),
     )?;
     Ok(Json(rec))
 }
@@ -749,6 +786,7 @@ async fn handle_record_ci(
 
 #[derive(Deserialize)]
 struct RecordReviewReq {
+    session_id: Option<String>,
     pr_number: u32,
     is_delivery_gate: bool,
     reviewer_team: String,
@@ -765,13 +803,14 @@ async fn handle_record_review(
 ) -> Result<impl IntoResponse, ApiError> {
     let caller = require_bearer(&state, &headers)?;
     require_own_seat(&state, &caller, &req.reviewer_team)?;
-    let rec = state.store.record_pr_review_with_report(
+    let rec = state.store.record_session_review(
         req.pr_number,
         req.is_delivery_gate,
         &req.reviewer_team,
         &req.target_patch_hash,
         &req.verdict,
         req.report.as_deref(),
+        req.session_id.as_deref(),
         now_epoch_ms(),
     )?;
     Ok(Json(rec))
@@ -1019,7 +1058,7 @@ async fn handle_create_durable(
 ) -> Result<impl IntoResponse, ApiError> {
     let caller = require_bearer(&state, &headers)?;
     enforce_actor_matches_caller(&state, &caller, Some(&req.owner_team))?;
-    let rec = state.store.create_durable_task(
+    let rec = state.store.with_audit_caller(&caller).create_durable_task(
         &req.task_id,
         &req.owner_team,
         req.restart_limit.unwrap_or(3),
@@ -1049,7 +1088,7 @@ async fn handle_park_durable(
     } else {
         WaitPolicy::Any
     };
-    let rec = state.store.park_durable_task(
+    let rec = state.store.with_audit_caller(&caller).park_durable_task(
         &req.task_id,
         pol,
         req.wait_signals,
@@ -1072,14 +1111,17 @@ async fn handle_signal_durable(
     headers: HeaderMap,
     Json(req): Json<SignalDurableReq>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _caller = require_bearer(&state, &headers)?;
-    let (outcome, task) = state.store.deliver_durable_signal(
-        &req.task_id,
-        &req.signal_name,
-        &req.signal_key,
-        &req.payload,
-        now_epoch_ms(),
-    )?;
+    let caller = require_bearer(&state, &headers)?;
+    let (outcome, task) = state
+        .store
+        .with_audit_caller(&caller)
+        .deliver_durable_signal(
+            &req.task_id,
+            &req.signal_name,
+            &req.signal_key,
+            &req.payload,
+            now_epoch_ms(),
+        )?;
     Ok(Json(serde_json::json!({
         "outcome": format!("{outcome:?}"),
         "payload": req.payload,
@@ -1102,6 +1144,7 @@ async fn handle_restart_durable(
     enforce_actor_matches_caller(&state, &caller, Some(&existing.owner_team))?;
     let rec = state
         .store
+        .with_audit_caller(&caller)
         .record_durable_restart(&req.task_id, now_epoch_ms())?;
     Ok(Json(rec))
 }
@@ -1113,7 +1156,11 @@ async fn handle_dynamic_teamwork(
 ) -> Result<impl IntoResponse, ApiError> {
     let caller = require_bearer(&state, &headers)?;
     enforce_actor_matches_caller(&state, &caller, Some(&plan.pm_header_team))?;
-    let (msgs, task) = teamloom_core::sdk::dynamic_teamwork(&state.store, &plan, now_epoch_ms())?;
+    let (msgs, task) = teamloom_core::sdk::dynamic_teamwork(
+        &state.store.with_audit_caller(&caller),
+        &plan,
+        now_epoch_ms(),
+    )?;
     Ok(Json(serde_json::json!({
         "dispatched_msg_ids": msgs,
         "parked_task": task,
@@ -1533,6 +1580,7 @@ const BOARD_HTML: &str = r#"<!doctype html>
       --cyan: #39c5cf;
     }
     * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
     body {
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
       background: var(--bg);
@@ -1622,7 +1670,7 @@ const BOARD_HTML: &str = r#"<!doctype html>
     }
     .kanban-grid {
       display: grid;
-      grid-template-columns: repeat(6, minmax(235px, 1fr));
+      grid-template-columns: repeat(6, minmax(205px, 1fr));
       gap: 12px;
       overflow-x: auto;
       padding-bottom: 8px;
@@ -1655,7 +1703,7 @@ const BOARD_HTML: &str = r#"<!doctype html>
       padding: 10px 11px;
       font-size: 12.5px;
     }
-    .kcard-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; margin-bottom: 6px; }
+    .kcard-top { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 6px; margin-bottom: 6px; }
     .kcard-id { font-weight: 700; color: var(--accent); font-size: 11.5px; }
     .kcard-title { font-weight: 600; color: var(--text); margin-bottom: 7px; }
     .kcard-meta { display: flex; flex-wrap: wrap; gap: 5px; font-size: 11px; color: var(--muted); }
@@ -1691,23 +1739,34 @@ const BOARD_HTML: &str = r#"<!doctype html>
     table { width: 100%; border-collapse: collapse; font-size: 12px; }
     th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
     th { color: var(--muted); font-weight: 600; font-size: 11px; text-transform: uppercase; }
+    .panel, .controls, .brand, .section-grid > * { min-width: 0; }
+    .brand h1, .kcard, .panel { overflow-wrap: anywhere; }
+    @media(max-width: 640px) {
+      body { padding: 12px; }
+      .kanban-grid { grid-template-columns: 1fr; }
+      .col { min-height: auto; min-width: 0; }
+      .col:not(:has(.kcard)) .col-body { display: none; }
+      .brand h1 { font-size: 17px; }
+      .controls { width: 100%; }
+      .controls input, #project { max-width: 100%; }
+    }
     #pair-box { margin-bottom: 16px; display: none; }
   </style>
 </head>
 <body>
   <header>
     <div class="brand">
-      <h1>teamloom · Scrum KANBAN &amp; Multi-Host Swarm Cockpit</h1>
+      <h1>TeamLoom · Delivery board</h1>
       <span id="conn-badge" class="badge yellow">Connecting...</span>
-      <span class="badge purple mono">Verus Verified</span>
+
     </div>
     <div class="controls">
       <a id="all-projects" href="/board" hidden>Show all projects</a>
       <select id="project" aria-label="Project" onchange="selectProject(this.value)" hidden></select>
       <span id="archive" class="badge yellow" hidden>Frozen</span>
-      <input id="search" placeholder="Filter cards / owner / PR..." oninput="render()" size="24" />
+      <input id="search" aria-label="Filter cards" placeholder="Filter cards / owner / PR..." oninput="render()" size="24" />
       <button onclick="refresh()">Refresh Now</button>
-      <button onclick="togglePair()">Pair Browser</button>
+      <button id="pair-action" hidden onclick="togglePair()">Pair Browser</button>
     </div>
   </header>
 
@@ -1826,6 +1885,7 @@ const BOARD_HTML: &str = r#"<!doctype html>
         const url = new URL('/api/board/state', location.origin);
         if (project !== null) url.searchParams.set('project', project);
         const r = await fetch(url);
+        document.getElementById('pair-action').hidden = r.status !== 401;
         if (!r.ok) {
           document.getElementById('conn-badge').className = 'badge red';
           document.getElementById('conn-badge').textContent =
@@ -1894,6 +1954,8 @@ const BOARD_HTML: &str = r#"<!doctype html>
       const rate = (x,n) => n ? Math.round(100*x/n)+'% ('+x+'/'+n+')' : 'no samples';
       document.getElementById('retro').textContent = stats
         ? [stats.timed ? 'Mean cycle '+(stats.total_cycle_ms/stats.timed/60000).toFixed(1)+' min ('+stats.timed+' timed)' : 'No timed merges',
+           stats.reviewed ? 'After final review '+(stats.total_after_review_ms/stats.reviewed/60000).toFixed(1)+' min ('+stats.reviewed+' timed)' : 'No timed reviews',
+           'Objection rounds '+stats.objections,
            'Patch retained '+rate(stats.preserved,stats.syncs),
            'Four-eye pass '+rate(stats.four_eye_pass, stats.merged),
            'Conforming '+rate(stats.conforming, stats.merged)].join('   ·   ')
@@ -1904,14 +1966,14 @@ const BOARD_HTML: &str = r#"<!doctype html>
       const mergedCircuits = (SNAP.pr_circuits || []).filter(c => c.status === 'merged').length;
 
       document.getElementById('kpis').innerHTML = [
-        { l: 'Kanban Delivery', v: doneAll + ' / ' + allCards.length, s: sprints.length + ' Scrum Sprints' },
+        { l: 'Kanban Delivery', v: doneAll + ' / ' + allCards.length, s: sprints.length + (sprints.length === 1 ? ' sprint' : ' sprints') },
         { l: 'PR Gate Circuits', v: openCircuits + ' Open · ' + mergedCircuits + ' Merged', s: (SNAP.pr_circuits || []).length + ' Tracked PRs' },
-        { l: 'Multi-Host Swarm', v: activeSeats + ' Ready / ' + (SNAP.teams || []).length, s: 'Mode: ' + SNAP.project_mode },
+        { l: 'Multi-Host Swarm', v: activeSeats + ' active or idle / ' + (SNAP.teams || []).length, s: 'Mode: ' + SNAP.project_mode },
         { l: 'Duplex A2A Queue', v: SNAP.unread_a2a_messages + ' Unsettled', s: SNAP.total_a2a_messages + ' Total Envelopes' },
         { l: 'Symphony & Laws', v: (SNAP.laws || []).length + ' Laws · ' + SNAP.project_points + ' pts', s: 'Fencing Epoch ' + SNAP.leader_epoch },
       ].map(x => `<div class="kpi"><div class="label">${esc(x.l)}</div><div class="val">${esc(x.v)}</div><div class="sub">${esc(x.s)}</div></div>`).join('');
 
-      let tabsHtml = `<button class="tab ${ACTIVE_SPRINT === 'ALL' ? 'active' : ''}" onclick="setSprint('ALL')">All Sprints (${allCards.length})</button>`;
+      let tabsHtml = `<button class="tab ${ACTIVE_SPRINT === 'ALL' ? 'active' : ''}" onclick="setSprint('ALL')">All cards (${allCards.length})</button>`;
       for (const sp of sprints) {
         const list = Object.values(sp.cards || {});
         const d = list.filter(c => c.state === 'done').length;
@@ -1944,7 +2006,7 @@ const BOARD_HTML: &str = r#"<!doctype html>
               <span class="kcard-id mono">${esc(c.card_id)}</span>
               <span>
                 ${c.points ? `<span class="badge blue mono">${c.points}pt</span>` : ''}
-                <span class="badge mono">${esc(c._scope)}</span>
+                ${sprints.length > 1 && ACTIVE_SPRINT === 'ALL' ? `<span class="badge mono">${esc(c._scope)}</span>` : ''}
               </span>
             </div>
             <div class="kcard-title">${esc(c.title)}</div>

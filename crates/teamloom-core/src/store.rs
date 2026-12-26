@@ -259,9 +259,9 @@ pub struct LawRecord {
 pub struct AuditEvent {
     /// Monotonic event cursor sequence.
     pub event_seq: u64,
-    /// Event category (`"seat"`, `"a2a"`, `"circuit"`, `"durable"`, `"kanban"`, `"symphony"`, `"law"`).
+    /// Event category, e.g. `a2a`, `artifact`, `durable`, `circuit` or `law`.
     pub category: String,
-    /// Acting seat or `"operator"`.
+    /// Acting seat, `operator` or `sdk` for unattributed local calls.
     pub actor: String,
     /// Target identifier.
     pub subject: String,
@@ -354,6 +354,8 @@ pub struct TeamLoomStore {
     repository_actor: &'static str,
     expected_epoch: Option<u64>,
     require_operator_epoch: bool,
+    require_review_session: bool,
+    audit_actor: Option<String>,
     shared_dir: PathBuf,
 }
 
@@ -387,9 +389,11 @@ impl TeamLoomStore {
             conn: Arc::new(Mutex::new(conn)),
             expected_epoch: None,
             require_operator_epoch: false,
+            require_review_session: false,
             git_dir: None,
             repository_token_digest: None,
             repository_actor: "repository-sdk",
+            audit_actor: None,
             shared_dir: shared_dir.to_path_buf(),
         };
         store.init_schema(operator_token)?;
@@ -405,9 +409,11 @@ impl TeamLoomStore {
             conn: Arc::new(Mutex::new(conn)),
             expected_epoch: None,
             require_operator_epoch: false,
+            require_review_session: false,
             git_dir: None,
             repository_token_digest: None,
             repository_actor: "repository-sdk",
+            audit_actor: None,
             shared_dir: shared_dir.to_path_buf(),
         };
         store.init_schema(Some(operator_token))?;
@@ -484,6 +490,17 @@ impl TeamLoomStore {
     pub fn with_expected_epoch(&self, expected: u64) -> Self {
         Self {
             expected_epoch: Some(expected),
+            ..self.clone()
+        }
+    }
+
+    /// Attribute actions to the authenticated request, including operators acting for a seat.
+    /// The identity is local to this handle. It does not confer any permissions.
+    #[must_use]
+    pub fn with_audit_caller(&self, caller: &AuthenticatedCaller) -> Self {
+        let actor = caller.bound_team_name.as_deref().unwrap_or("operator");
+        Self {
+            audit_actor: Some(actor.to_owned()),
             ..self.clone()
         }
     }
@@ -810,6 +827,32 @@ impl TeamLoomStore {
             expected_prev = eh;
         }
         Ok(())
+    }
+
+    fn append_action_tx(
+        &self,
+        conn: &Connection,
+        category: &str,
+        fallback_actor: &str,
+        subject: &str,
+        detail: serde_json::Value,
+        now_ms: u64,
+    ) -> Result<(), TeamLoomError> {
+        fn label(id: &str) -> &str {
+            if detect_secret_pattern(id).is_some() {
+                "[redacted]"
+            } else {
+                id
+            }
+        }
+        Self::append_audit_tx(
+            conn,
+            category,
+            label(self.audit_actor.as_deref().unwrap_or(fallback_actor)),
+            label(subject),
+            detail,
+            now_ms,
+        )
     }
 
     fn append_audit_tx(
@@ -1266,6 +1309,15 @@ impl TeamLoomStore {
                 bytes: u64::try_from(content.len()).unwrap_or(0),
             });
         }
+        // Fail before publishing if the audit append fails. A filesystem error rolls it back.
+        self.append_action_tx(
+            &tx,
+            "artifact",
+            "sdk",
+            &sha256_hex(rel_path.as_bytes()),
+            serde_json::json!({"action": "put_shared_artifact", "bytes": content.len()}),
+            now_epoch_ms(),
+        )?;
         if let Some(parent) = full_path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -1559,6 +1611,14 @@ impl TeamLoomStore {
                          WHERE msg_id = ?2",
                         params![i64::try_from(until).unwrap_or(i64::MAX), id],
                     )?;
+                    self.append_action_tx(
+                        &tx,
+                        "a2a",
+                        team_name,
+                        &id,
+                        serde_json::json!({"action": "lease_a2a", "lease_until_ms": until}),
+                        now_ms,
+                    )?;
                     out.push(Self::load_a2a_by_id_tx(&tx, &id)?);
                     continue;
                 }
@@ -1607,12 +1667,23 @@ impl TeamLoomStore {
             )));
         }
 
-        tx.execute(
+        // Only the first settlement changes the message, after checking the caller as usual.
+        let changed = tx.execute(
             "UPDATE a2a_messages
              SET status = 'acked', durably_settled = 1, acked_ms = ?1
-             WHERE msg_id = ?2",
+             WHERE msg_id = ?2 AND durably_settled = 0",
             params![i64::try_from(now_ms).unwrap_or(i64::MAX), msg_id],
         )?;
+        if changed != 0 {
+            self.append_action_tx(
+                &tx,
+                "a2a",
+                actor_team,
+                msg_id,
+                serde_json::json!({"action": "ack_a2a"}),
+                now_ms,
+            )?;
+        }
         let updated = Self::load_a2a_by_id_tx(&tx, msg_id)?;
         tx.commit()?;
         Ok(updated)
@@ -1863,6 +1934,59 @@ impl TeamLoomStore {
         Ok(())
     }
 
+    // One target per control plane. Commit order resolves even same-timestamp observations.
+    fn target_tip_tx(conn: &Connection) -> Result<Option<String>, TeamLoomError> {
+        Ok(conn
+            .query_row(
+                "SELECT CASE json_extract(detail_json,'$.action')
+                 WHEN 'observe_pr_merge' THEN json_extract(detail_json,'$.merge_commit_sha')
+                 ELSE json_extract(detail_json,'$.target_tip_sha') END
+             FROM audit_events WHERE category='circuit'
+               AND json_extract(detail_json,'$.action') IN ('observe_pr_merge','observe_target')
+             ORDER BY event_seq DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn base_current_tx(conn: &Connection, base: &str) -> Result<bool, TeamLoomError> {
+        let tip = Self::target_tip_tx(conn)?;
+        Ok(repository::target_matches(
+            tip.is_some(),
+            tip.as_deref() == Some(base),
+        ))
+    }
+
+    fn observe_target_tx(
+        &self,
+        conn: &Connection,
+        tip: &str,
+        now_ms: u64,
+    ) -> Result<(), TeamLoomError> {
+        validate_git_oid("target_tip_sha", tip)?;
+        if Self::target_tip_tx(conn)?.as_deref() != Some(tip) {
+            Self::append_audit_tx(
+                conn,
+                "circuit",
+                self.repository_actor,
+                "target",
+                serde_json::json!({"action":"observe_target","target_tip_sha":tip}),
+                now_ms,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Report the target branch independently of a PR's tested base, even before registration.
+    pub fn observe_target(&self, target_tip_sha: &str, now_ms: u64) -> Result<(), TeamLoomError> {
+        let conn = self.lock_conn()?;
+        let tx = self.transaction(&conn)?;
+        self.observe_target_tx(&tx, target_tip_sha, now_ms)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Synchronize observed PR head, target base, and `git patch-id --verbatim` diff (`C2a`, `C4`, `N8`, `I3`).
     pub fn sync_pr_head(
         &self,
@@ -1872,8 +1996,41 @@ impl TeamLoomStore {
         diff_bytes: &[u8],
         now_ms: u64,
     ) -> Result<PrCircuitRecord, TeamLoomError> {
+        self.sync_pr_head_with_target(
+            pr_number,
+            new_head_sha,
+            new_base_sha,
+            diff_bytes,
+            now_ms,
+            None,
+        )
+    }
+
+    /// Report the PR and an optional independently observed target in one atomic write.
+    /// A PR base alone never moves the authoritative branch.
+    pub fn sync_pr_head_with_target(
+        &self,
+        pr_number: u32,
+        new_head_sha: &str,
+        new_base_sha: &str,
+        diff_bytes: &[u8],
+        now_ms: u64,
+        target_tip_sha: Option<&str>,
+    ) -> Result<PrCircuitRecord, TeamLoomError> {
         validate_git_oid("new_head_sha", new_head_sha)?;
         validate_git_oid("new_base_sha", new_base_sha)?;
+        // Hosts report the current target ref. A stale PR may contain only its merge base.
+        let contained;
+        let new_base_sha = if let Some(repo) = &self.git_dir {
+            if target_tip_sha == Some(new_base_sha) {
+                contained = crate::repository::merge_base(repo, new_base_sha, new_head_sha)?;
+                contained.as_str()
+            } else {
+                new_base_sha
+            }
+        } else {
+            new_base_sha
+        };
         let (new_patch_hash, new_patch_id) = crate::repository::patch_identity(
             self.git_dir.as_deref(),
             new_base_sha,
@@ -1887,6 +2044,9 @@ impl TeamLoomStore {
         let tx = self.transaction(&conn)?;
         let loaded = Self::load_circuit_full_tx(&tx, pr_number)?;
 
+        if let Some(tip) = target_tip_sha {
+            self.observe_target_tx(&tx, tip, now_ms)?;
+        }
         // Historical databases have no attested head. Never reuse their unsigned approvals.
         let attested = Self::repository_observed(&tx, pr_number)?;
         let prior = if attested {
@@ -2042,6 +2202,7 @@ impl TeamLoomStore {
             )
             .is_ok()
                 && Self::check_review_roles_tx(&tx, &rec).is_ok()
+                && Self::base_current_tx(&tx, &rec.base_sha)?
             {
                 "success"
             } else {
@@ -2091,6 +2252,38 @@ impl TeamLoomStore {
         report: Option<&str>,
         now_ms: u64,
     ) -> Result<PrCircuitRecord, TeamLoomError> {
+        self.record_session_review(
+            pr_number,
+            is_delivery_gate,
+            reviewer_team,
+            target_patch_hash,
+            verdict_str,
+            report,
+            None,
+            now_ms,
+        )
+    }
+
+    /// Require reviewers to supply their registered native session for every new verdict.
+    #[must_use]
+    pub fn require_review_session(mut self, required: bool) -> Self {
+        self.require_review_session = required;
+        self
+    }
+
+    /// Check the reported session against the seat inside the review transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_session_review(
+        &self,
+        pr_number: u32,
+        is_delivery_gate: bool,
+        reviewer_team: &str,
+        target_patch_hash: &str,
+        verdict_str: &str,
+        report: Option<&str>,
+        session_id: Option<&str>,
+        now_ms: u64,
+    ) -> Result<PrCircuitRecord, TeamLoomError> {
         validate_identifier("reviewer_team", reviewer_team)?;
         validate_git_oid("target_patch_hash", target_patch_hash)?;
         let verdict = parse_gate_verdict(verdict_str)?;
@@ -2112,6 +2305,23 @@ impl TeamLoomStore {
             ));
         }
 
+        let registered: Option<String> = tx
+            .query_row(
+                "SELECT session_id FROM teams WHERE team_name=?1",
+                [reviewer_team],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        if !repository::session_matches(
+            self.require_review_session,
+            session_id.is_some(),
+            registered.as_deref() == session_id,
+        ) {
+            return Err(TeamLoomError::Forbidden(
+                "review session missing or replaced".into(),
+            ));
+        }
         let reviewer_snap = Self::load_seat_snapshot_tx(&tx, reviewer_team)?;
         let assigned = tx.query_row("SELECT verifier_team_num,delivery_team_num FROM pr_review_assignments WHERE pr_number=?1",
             params![pr_number], |r| if is_delivery_gate {r.get(1)} else {r.get(0)}).optional()?;
@@ -2204,6 +2414,7 @@ impl TeamLoomStore {
             &pr_number.to_string(),
             serde_json::json!({
                 "action": "record_pr_review",
+                "session_id": session_id,
                 "report": report,
                 "target_patch_hash": target_patch_hash,
                 "head_sha": loaded.record.head_sha,
@@ -2663,13 +2874,14 @@ impl TeamLoomStore {
                     "seat '{caller_team}' is not the active '{seat_role}'"
                 )));
             }
-            conn.execute(
+            let signed = conn.execute(
                 "INSERT INTO pending_law_consents (law_id, version, payload_sha256, seat_role, seat_team, consented_ms)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                  ON CONFLICT(law_id, version, seat_role) DO UPDATE SET
                     payload_sha256 = excluded.payload_sha256,
                     seat_team = excluded.seat_team,
-                    consented_ms = excluded.consented_ms",
+                    consented_ms = excluded.consented_ms
+                 WHERE seat_team != excluded.seat_team OR payload_sha256 != excluded.payload_sha256",
                 params![
                     law_id,
                     new_version,
@@ -2679,6 +2891,19 @@ impl TeamLoomStore {
                     i64::try_from(now_ms).unwrap_or(i64::MAX),
                 ],
             )?;
+            if signed != 0 {
+                self.append_action_tx(
+                    &conn,
+                    "law",
+                    caller_team,
+                    law_id,
+                    serde_json::json!({
+                        "action": "submit_law_consent", "version": new_version,
+                        "role": seat_role, "payload_sha256": payload_sha,
+                    }),
+                    now_ms,
+                )?;
+            }
             let peer_role = if seat_role == "pm-header" {
                 "pm-pair"
             } else {
@@ -2807,7 +3032,7 @@ impl TeamLoomStore {
         validate_identifier("owner_team", owner_team)?;
         let conn = self.lock_conn()?;
         let tx = self.transaction(&conn)?;
-        tx.execute(
+        let created = tx.execute(
             "INSERT OR IGNORE INTO durable_tasks (
                 task_id, owner_team, status, restarts, restart_limit,
                 wait_policy, wait_signals_json, wait_until_ms, last_wake_kind, updated_ms
@@ -2819,6 +3044,16 @@ impl TeamLoomStore {
                 i64::try_from(now_ms).unwrap_or(i64::MAX),
             ],
         )?;
+        if created != 0 {
+            self.append_action_tx(
+                &tx,
+                "durable",
+                owner_team,
+                task_id,
+                serde_json::json!({"action": "create_durable_task"}),
+                now_ms,
+            )?;
+        }
         Self::sweep_task_deadline_tx(&tx, task_id, now_ms)?;
         let rec = Self::load_durable_task_tx(&tx, task_id)?;
         tx.commit()?;
@@ -2874,7 +3109,7 @@ impl TeamLoomStore {
 
         let conn = self.lock_conn()?;
         let tx = self.transaction(&conn)?;
-        let current = Self::load_durable_task_tx(&tx, task_id)?;
+        let mut current = Self::load_durable_task_tx(&tx, task_id)?;
         let cur_status = parse_durable_status(&current.status)?;
 
         let mut available_count: u32 = 0;
@@ -2954,6 +3189,20 @@ impl TeamLoomStore {
             ],
         )?;
         let rec = Self::load_durable_task_tx(&tx, task_id)?;
+        // A repeated wait may refresh updated_ms without changing any condition.
+        current.updated_ms = rec.updated_ms;
+        if wake_kind == WakeKind::EarlySignal || rec != current {
+            self.append_action_tx(
+                &tx,
+                "durable",
+                &current.owner_team,
+                task_id,
+                serde_json::json!({
+                    "action": "park_durable_task", "wake_kind": format_wake_kind(wake_kind),
+                }),
+                now_ms,
+            )?;
+        }
         tx.commit()?;
         Ok(rec)
     }
@@ -3119,6 +3368,17 @@ impl TeamLoomStore {
                     ],
                 )?;
             }
+            self.append_action_tx(
+                &tx,
+                "durable",
+                "sdk",
+                task_id,
+                serde_json::json!({
+                    "action": "deliver_durable_signal", "wake_kind": format_wake_kind(wake_kind),
+                    "slot_sha256": sha256_hex(format!("{signal_name}\n{signal_key}").as_bytes()),
+                }),
+                now_ms,
+            )?;
         }
 
         let updated = Self::load_durable_task_tx(&tx, task_id)?;
@@ -3146,6 +3406,19 @@ impl TeamLoomStore {
             ],
         )?;
         let updated = Self::load_durable_task_tx(&tx, task_id)?;
+        if task.restarts != updated.restarts || task.status != updated.status {
+            self.append_action_tx(
+                &tx,
+                "durable",
+                &task.owner_team,
+                task_id,
+                serde_json::json!({
+                    "action": "record_durable_restart", "restarts": updated.restarts,
+                    "status": updated.status,
+                }),
+                now_ms,
+            )?;
+        }
         tx.commit()?;
         Ok(updated)
     }
@@ -4193,7 +4466,8 @@ impl TeamLoomStore {
             params![i64::try_from(now_ms).unwrap_or(0)],
             |r| r.get(0),
         )?;
-        let retro = crate::retro::Retro::load(&conn, &pr_circuits, &kanban_sprints)?;
+        let retro =
+            crate::retro::Retro::load(&conn, &pr_circuits, &kanban_sprints, &kanban_projects)?;
         Ok(SystemStatusSnapshot {
             retro,
             leader_epoch,

@@ -174,13 +174,14 @@ pub(super) async fn run(
             "check results refer to another head".into(),
         ));
     }
+    report["target_tip_sha"] = json!(base);
     let ci = ci_state(&commit["statusCheckRollup"]["contexts"]);
     let synced = backend
         .call(
             "POST",
             "/api/scrum/sync-head",
             token,
-            Some(&json!({"pr_number":pr,"new_head_sha":head,"new_base_sha":base})),
+            Some(&json!({"pr_number":pr,"new_head_sha":head,"new_base_sha":base,"target_tip_sha":base})),
         )
         .await?;
     let record = backend
@@ -193,7 +194,7 @@ pub(super) async fn run(
         .await?;
     if record["pr_number"] != pr
         || record["head_sha"] != head
-        || record["base_sha"] != base
+        || record["base_sha"] != synced["base_sha"]
         || record["patch_hash"] != synced["patch_hash"]
         || record["ci_state"] != ci
     {

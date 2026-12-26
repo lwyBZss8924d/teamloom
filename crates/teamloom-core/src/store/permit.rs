@@ -28,13 +28,6 @@ pub enum MergeResult {
     NotMerged,
 }
 
-fn base_current(conn: &Connection, base: &str) -> Result<bool, TeamLoomError> {
-    let tip = conn.query_row("SELECT json_extract(detail_json, '$.merge_commit_sha')
-        FROM audit_events WHERE category='circuit' AND json_extract(detail_json,'$.action')='observe_pr_merge'
-        ORDER BY event_seq DESC LIMIT 1", [], |r| r.get::<_,String>(0)).optional()?;
-    Ok(tip.is_none_or(|sha| sha == base))
-}
-
 impl TeamLoomStore {
     fn eligible(
         conn: &Connection,
@@ -60,7 +53,7 @@ impl TeamLoomStore {
         match decide(
             existing.is_some(),
             head.is_none_or(|h| h == loaded.record.head_sha),
-            base_current(conn, &loaded.record.base_sha)?,
+            TeamLoomStore::base_current_tx(conn, &loaded.record.base_sha)?,
         ) {
             Decision::InDoubt => {
                 let (pending, sha, id) =
@@ -197,7 +190,11 @@ pub(super) fn settle(
         params![pr.pr_number,head,pr.base_sha,pr.patch_hash],|r|r.get(0))?;
     conn.execute("DELETE FROM merge_permit WHERE pr=?1", [pr.pr_number])?;
     Ok(
-        if conforms(exact, green, base_current(conn, &pr.base_sha)?) {
+        if conforms(
+            exact,
+            green,
+            TeamLoomStore::base_current_tx(conn, &pr.base_sha)?,
+        ) {
             MergeConformity::Conforming
         } else {
             MergeConformity::OutOfBand

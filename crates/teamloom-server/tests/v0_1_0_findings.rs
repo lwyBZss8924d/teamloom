@@ -339,6 +339,68 @@ async fn t6_a_judge_accepts_only_an_objection_that_exists() {
 }
 
 #[tokio::test]
+async fn t8_history_attributes_changes_without_recording_content_or_retries() {
+    let board = Board::new().await;
+    let msg = board.send("header", "author", "question", None).await;
+    let history = |since| board.store.list_audit_events(since, 100).expect("history");
+    let cursor = history(0).last().expect("send").event_seq;
+    assert_eq!(board.unread("author", "author", 0).await, 1);
+    assert_eq!(board.unread("author", "author", 60_000).await, 1);
+    assert_eq!(board.unread("author", "author", 60_000).await, 0);
+    let ack = json!({"actor_team": "author", "msg_id": msg});
+    assert!(refused(
+        board.post("header", "/api/a2a/ack", ack.clone()).await.0
+    ));
+    let task = json!({"task_id": "job", "owner_team": "header"});
+    let wait = json!({"task_id": "job", "policy": "all", "wait_signals": [["done","private-key"]]});
+    let signal = json!({
+        "task_id": "job", "signal_name": "done", "signal_key": "private-key",
+        "payload": "private-result",
+    });
+    let file = json!({"rel_path": "private-file.md", "content_utf8": "private-data"});
+    let law = json!({
+        "law_id": "rule", "version": 1, "title": "private-title", "body_en": "private-text",
+        "header_team": "header", "pair_team": "pair",
+    });
+    for (actor, path, body) in [
+        ("author", "/api/a2a/ack", ack),
+        ("header", "/api/durable/tasks", task),
+        ("header", "/api/durable/park", wait),
+        ("author", "/api/durable/signal", signal),
+        ("author", "/api/workspace/artifacts", file),
+        ("pair", "/api/scrum/laws", law),
+    ] {
+        for _ in 0..2 {
+            assert!(board.post(actor, path, body.clone()).await.0.is_success());
+        }
+    }
+    board
+        .post("operator", "/api/durable/restart", json!({"task_id":"job"}))
+        .await;
+    let events = history(cursor);
+    assert_eq!(
+        events
+            .iter()
+            .map(|e| (e.actor.as_str(), &e.detail["action"]))
+            .collect::<Vec<_>>(),
+        [
+            ("author", &json!("lease_a2a")),
+            ("author", &json!("ack_a2a")),
+            ("header", &json!("create_durable_task")),
+            ("header", &json!("park_durable_task")),
+            ("author", &json!("deliver_durable_signal")),
+            ("author", &json!("put_shared_artifact")),
+            ("pair", &json!("submit_law_consent")),
+            ("operator", &json!("record_durable_restart")),
+        ]
+    );
+    let visible = json!(events).to_string();
+    for text in ["private-", "A message", "Please read this."] {
+        assert!(!visible.contains(text));
+    }
+}
+
+#[tokio::test]
 async fn t9_passing_a_task_on_does_not_settle_it() {
     let board = Board::new().await;
     let task = board.send("header", "author", "dispatch", None).await;
@@ -686,6 +748,74 @@ async fn imported_items_use_repository_truth_and_exclude_the_change_owner() {
 }
 
 #[tokio::test]
+async fn independent_target_then_merge_supersede_advisory_pr_bases() {
+    let board = Board::new().await;
+    let path = "/api/scrum/observe-target";
+    let tip = json!({"target_tip_sha":HEAD_2});
+    assert!(refused(board.post("author", path, tip.clone()).await.0));
+    assert_eq!(
+        board.post("operator", path, tip.clone()).await.0,
+        StatusCode::OK
+    );
+    // Neither registration nor an older PR sync can move the target backward.
+    let patch = board.register().await;
+    assert_eq!(
+        board.review("verifier", false, &patch, "pass").await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        board.review("delivery", true, &patch, "pass").await,
+        StatusCode::OK
+    );
+    assert_eq!(board.ci("operator", HEAD_1).await, StatusCode::OK);
+    assert_eq!(board.permit().await, StatusCode::CONFLICT);
+    let mut sync = json!({"pr_number":7,"new_head_sha":HEAD_3,
+        "new_base_sha":HEAD_2,"target_tip_sha":BASE,"diff_text":diff("good();")});
+    assert_eq!(
+        board
+            .post("operator", "/api/scrum/sync-head", sync.clone())
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let ci = json!({"pr_number":7,"target_head_sha":HEAD_3,"ci_state":"success"});
+    assert_eq!(
+        board.post("operator", "/api/scrum/ci", ci.clone()).await.1["repository_check"],
+        "pending"
+    );
+    assert_eq!(board.permit().await, StatusCode::CONFLICT);
+    board
+        .store
+        .observe_target(HEAD_2, 1)
+        .expect("observation by commit order");
+    assert_eq!(
+        board.post("operator", "/api/scrum/ci", ci).await.1["repository_check"],
+        "success"
+    );
+    // A separately observed merge becomes the newest target even without an explicit tip.
+    let other = json!({"pr_number":8,"caller_team":"header","owner_team":"author",
+        "head_sha":HEAD_1,"base_sha":BASE,"diff_text":diff("other();")});
+    assert_eq!(
+        board.post("header", "/api/scrum/circuits", other).await.0,
+        StatusCode::OK
+    );
+    board
+        .store
+        .observe_pr_merge(8, HEAD_1, MERGE, 1)
+        .expect("observe actual merge");
+    assert_eq!(board.permit().await, StatusCode::CONFLICT);
+    sync["new_head_sha"] = json!(HEAD_1);
+    sync["new_base_sha"] = json!(MERGE);
+    sync["target_tip_sha"] = Value::Null;
+    assert_eq!(
+        board.post("operator", "/api/scrum/sync-head", sync).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(board.ci("operator", HEAD_1).await, StatusCode::OK);
+    assert_eq!(board.permit().await, StatusCode::OK);
+}
+
+#[tokio::test]
 async fn repository_reporting_is_separate_from_registration_review_and_operator_control() {
     let mut board = Board::new().await;
     for forbidden in ["", "key-operator", "key-verifier"] {
@@ -723,6 +853,22 @@ async fn repository_reporting_is_separate_from_registration_review_and_operator_
             .0
     ));
 
+    for (actor, status) in [
+        ("operator", StatusCode::FORBIDDEN),
+        ("repository", StatusCode::OK),
+    ] {
+        assert_eq!(
+            board
+                .post(
+                    actor,
+                    "/api/scrum/observe-target",
+                    json!({"target_tip_sha":BASE})
+                )
+                .await
+                .0,
+            status
+        );
+    }
     let register = json!({
         "pr_number": 7, "caller_team": "header", "owner_team": "author",
         "verifier_team":"verifier","delivery_team":"delivery",

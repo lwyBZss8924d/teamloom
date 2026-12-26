@@ -36,6 +36,22 @@ pub(crate) fn bare_dir(path: &Path) -> Result<PathBuf, TeamLoomError> {
     Ok(repo)
 }
 
+/// Resolve the unique target commit actually contained in a proposed head.
+pub(crate) fn merge_base(repo: &Path, tip: &str, head: &str) -> Result<String, TeamLoomError> {
+    let result = git(repo)
+        .args(["merge-base", "--all", tip, head])
+        .output()?;
+    let base = String::from_utf8_lossy(&result.stdout);
+    if !result.status.success() || base.lines().count() != 1 {
+        return Err(TeamLoomError::Conflict(
+            "missing or ambiguous merge base".into(),
+        ));
+    }
+    let base = base.trim();
+    validate_git_oid("merge_base", base)?;
+    Ok(base.to_owned())
+}
+
 fn repository_patch(repo: &Path, base: &str, head: &str) -> Result<(String, u64), TeamLoomError> {
     for oid in [base, head] {
         validate_git_oid("commit", oid)?;
