@@ -69,6 +69,8 @@ enum Commands {
     },
     /// Inspect complete multi-host swarm, Kanban, Symphony, A2A, laws, and PR circuit telemetry.
     Status,
+    /// Aggregate observed PR cycle time and review evidence for linked sprints.
+    Retro,
     /// Read append-only audit events after `--since`.
     Events {
         #[arg(long, default_value_t = 0)]
@@ -238,6 +240,11 @@ enum A2aAction {
 
 #[derive(Subcommand)]
 enum WorkspaceAction {
+    /// Check a resource against open cards. A conflict returns a nonzero exit code.
+    CheckCleanable {
+        #[arg(long)]
+        resource: String,
+    },
     /// Upload an immutable UTF-8 artifact into the confined shared workspace.
     Put {
         #[arg(long)]
@@ -396,6 +403,9 @@ enum KanbanAction {
         evidence: Option<String>,
         #[arg(long)]
         blocker: Option<String>,
+        /// Repeat for each volume name or canonical path that must survive cleanup.
+        #[arg(long = "pin")]
+        pinned_resources: Vec<String>,
         #[arg(long)]
         expected_version: Option<u64>,
         #[arg(long)]
@@ -602,6 +612,7 @@ async fn dispatch_via_service(
     match command {
         Commands::Server { .. } | Commands::WorkflowCheck { .. } => unreachable!(),
         Commands::Status => backend.call("GET", "/api/status", token, None).await,
+        Commands::Retro => backend.call("GET", "/api/retro", token, None).await,
         Commands::Events { since, limit } => {
             let path = format!("/api/events?since={since}&limit={limit}");
             backend.call("GET", &path, token, None).await
@@ -741,6 +752,16 @@ async fn dispatch_via_service(
             }
         },
         Commands::Workspace { action } => match action {
+            WorkspaceAction::CheckCleanable { resource } => {
+                backend
+                    .call(
+                        "POST",
+                        "/api/workspace/check-cleanable",
+                        token,
+                        Some(&json!({"resource": resource})),
+                    )
+                    .await
+            }
             WorkspaceAction::Put { rel_path, file } => {
                 let content_utf8 = fs::read_to_string(&file)?;
                 backend
@@ -977,6 +998,7 @@ async fn dispatch_via_service(
                 summary,
                 evidence,
                 blocker,
+                pinned_resources,
                 expected_version,
                 actor,
             } => {
@@ -989,6 +1011,7 @@ async fn dispatch_via_service(
                     points,
                     result_summary: summary,
                     evidence_ref: evidence,
+                    pinned_resources,
                     blocker,
                     done_at_ms: None,
                 };

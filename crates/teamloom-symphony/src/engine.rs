@@ -136,6 +136,9 @@ pub struct KanbanCard {
     /// Optional concise delivery/verification summary shown in the Kanban viewer.
     #[serde(default)]
     pub result_summary: Option<String>,
+    /// Cleanup exclusions. Pins accumulate until the card is done or canceled.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned_resources: Vec<String>,
     /// Optional evidence artifact locator.
     #[serde(default)]
     pub evidence_ref: Option<String>,
@@ -203,6 +206,12 @@ pub fn apply_kanban_mutation(
         } else {
             card.done_at_ms = None;
         }
+        if let Some(previous) = merged.get(&card.card_id) {
+            card.pinned_resources
+                .extend(previous.pinned_resources.iter().cloned());
+        }
+        card.pinned_resources.sort();
+        card.pinned_resources.dedup();
         merged.insert(card.card_id.clone(), card);
     }
 

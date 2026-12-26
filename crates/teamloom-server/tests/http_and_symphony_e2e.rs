@@ -369,6 +369,7 @@ async fn http_auth_symphony_single_truth_pipeline_kanban_cas_and_board_pairing()
             None,
             vec![KanbanCard {
                 card_id: "CARD-1".to_string(),
+                pinned_resources: vec!["private-archive".into()],
                 title: "Ship feature".to_string(),
                 state: KanbanCardState::Done,
                 owner_team: Some("builder-1".to_string()),
@@ -438,5 +439,70 @@ async fn http_auth_symphony_single_truth_pipeline_kanban_cas_and_board_pairing()
     )
     .await;
     assert_eq!(st_board_ok, StatusCode::OK);
+    assert!(!board_state.to_string().contains("private-archive"));
+    let (status, retro) =
+        send_json(&app, Method::GET, "/api/retro", Some("tok-h1"), None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(retro["sprints"]["SPRINT-A"]["merged"], 1);
+    assert_eq!(retro["sprints"]["SPRINT-A"]["four_eye_pass"], 1);
+    assert_eq!(retro["sprints"]["SPRINT-A"]["conforming"], 1);
+    assert_eq!(retro["sprints"]["SPRINT-A"]["timed"], 1);
     assert_eq!(board_state["teams"].as_array().expect("teams").len(), 5);
+}
+
+#[tokio::test]
+async fn cleanup_requires_a_complete_unpinned_snapshot() {
+    let tmp = TempDir::new().expect("tempdir");
+    let op = "test-operator";
+    let store = Arc::new(TeamLoomStore::open_in_memory(tmp.path(), op).expect("store"));
+    let app = build_router(store.clone());
+    let path = "/api/workspace/check-cleanable";
+    let check = |r: &str| Some(serde_json::json!({"resource": r}));
+    let (unauthorized, _) = send_json(&app, Method::POST, path, None, None, check("v")).await;
+    assert_eq!(unauthorized, StatusCode::UNAUTHORIZED);
+    let card = |status: &str| -> KanbanCard {
+        serde_json::from_value(serde_json::json!({
+            "card_id":"keep", "title":"Verify archive", "state":status
+        }))
+        .expect("legacy card")
+    };
+    for (idx, state) in [
+        "todo", "active", "review", "blocked", "done", "canceled", "active",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut item = card(state);
+        if idx == 0 {
+            item.pinned_resources = vec!["volume:v".into(), "/project/root".into()];
+        }
+        store
+            .apply_kanban_sprint("work", Some(idx as u64), vec![item], "operator", 4400)
+            .expect("CAS");
+        let (status, _) =
+            send_json(&app, Method::POST, path, Some(op), None, check("volume:v")).await;
+        let free = matches!(*state, "done" | "canceled");
+        assert_eq!(
+            status,
+            if free {
+                StatusCode::OK
+            } else {
+                StatusCode::CONFLICT
+            }
+        );
+        for name in ["/project", "/project/root", "/project/root/file"] {
+            assert_eq!(store.check_cleanable(name).is_ok(), free);
+        }
+        assert!(store.check_cleanable("/project/roots").is_ok());
+        assert!(store.check_cleanable("/project/../root").is_err());
+    }
+    let mut other = card("blocked");
+    other.pinned_resources = vec!["volume:v".into()];
+    store
+        .apply_kanban_sprint("another", None, vec![other], "operator", 4500)
+        .expect("another");
+    store
+        .apply_kanban_sprint("work", Some(7), vec![card("done")], "operator", 4600)
+        .expect("done");
+    assert!(store.check_cleanable("volume:v").is_err());
 }

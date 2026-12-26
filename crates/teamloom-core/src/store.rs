@@ -313,6 +313,9 @@ pub struct SystemStatusSnapshot {
     /// Bilaterally ratified constitutional laws (`C7`).
     #[serde(default)]
     pub laws: Vec<LawRecord>,
+    /// Descriptive retrospective, independent of merge authorization.
+    #[serde(default)]
+    pub retro: crate::retro::Retro,
     /// Total A2A messages stored.
     pub total_a2a_messages: u64,
     /// Unsettled unread A2A messages.
@@ -323,6 +326,11 @@ pub struct SystemStatusSnapshot {
 pub struct TeamLoomStore {
     conn: Mutex<Connection>,
     shared_dir: PathBuf,
+}
+
+// A corrupt record must not hide pins or turn a CAS update into an empty replacement.
+fn decode_sprint(raw: &str) -> Result<KanbanSprint, TeamLoomError> {
+    serde_json::from_str(raw).map_err(|e| TeamLoomError::Storage(format!("invalid sprint: {e}")))
 }
 
 impl TeamLoomStore {
@@ -2788,6 +2796,9 @@ impl TeamLoomStore {
         validate_identifier("scope", scope)?;
         for c in &cards {
             validate_identifier("card_id", &c.card_id)?;
+            for pin in &c.pinned_resources {
+                crate::resources::validate_pin(pin)?;
+            }
             if let Some(kind) = detect_secret_pattern(&c.title) {
                 return Err(TeamLoomError::SecretOrInjectionBlocked(format!(
                     "card title contains secret ({kind})"
@@ -2821,13 +2832,11 @@ impl TeamLoomStore {
             .query_row(
                 "SELECT sprint_json FROM kanban_sprints WHERE scope = ?1",
                 params![scope],
-                |r| {
-                    let j: String = r.get(0)?;
-                    Ok(serde_json::from_str(&j).ok())
-                },
+                |r| r.get::<_, String>(0),
             )
             .optional()?
-            .flatten();
+            .map(|s| decode_sprint(&s))
+            .transpose()?;
 
         let mut merged_cards = cards;
         if let Some(ref prev_sprint) = existing {
@@ -2906,17 +2915,8 @@ impl TeamLoomStore {
     pub fn list_kanban_sprints(&self) -> Result<Vec<KanbanSprint>, TeamLoomError> {
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare("SELECT sprint_json FROM kanban_sprints ORDER BY scope ASC")?;
-        let rows = stmt.query_map([], |r| {
-            let j: String = r.get(0)?;
-            Ok(serde_json::from_str::<KanbanSprint>(&j).ok())
-        })?;
-        let mut out = Vec::new();
-        for r in rows {
-            if let Some(s) = r? {
-                out.push(s);
-            }
-        }
-        Ok(out)
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        rows.map(|r| decode_sprint(&r?)).collect()
     }
 
     /// Configure or update a Symphony execution pool.
@@ -3500,7 +3500,9 @@ impl TeamLoomStore {
             params![i64::try_from(now_ms).unwrap_or(0)],
             |r| r.get(0),
         )?;
+        let retro = crate::retro::Retro::load(&conn, &pr_circuits, &kanban_sprints)?;
         Ok(SystemStatusSnapshot {
+            retro,
             leader_epoch,
             project_mode,
             project_points,

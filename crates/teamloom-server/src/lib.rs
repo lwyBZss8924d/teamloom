@@ -36,7 +36,12 @@ pub fn build_router(store: Arc<TeamLoomStore>) -> Router {
         .route("/api/board/approve", post(handle_board_approve))
         .route("/api/board/state", get(handle_board_state))
         .route("/api/status", get(handle_status))
+        .route("/api/retro", get(handle_retro))
         .route("/api/events", get(handle_events))
+        .route(
+            "/api/workspace/check-cleanable",
+            post(handle_check_cleanable),
+        )
         .route(
             "/api/swarm/seats",
             get(handle_list_seats).post(handle_upsert_seat),
@@ -192,6 +197,29 @@ fn enforce_actor_matches_caller(
 
 async fn handle_health() -> impl IntoResponse {
     Json(serde_json::json!({ "ok": true }))
+}
+
+#[derive(Deserialize)]
+struct CleanupCheck {
+    resource: String,
+}
+
+async fn handle_check_cleanable(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CleanupCheck>,
+) -> Result<impl IntoResponse, ApiError> {
+    require_bearer(&state, &headers)?;
+    state.store.check_cleanable(&req.resource)?;
+    Ok(Json(serde_json::json!({"cleanable": true})))
+}
+
+async fn handle_retro(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    require_bearer(&state, &headers)?;
+    Ok(Json(state.store.status_snapshot(now_epoch_ms())?.retro))
 }
 
 async fn handle_status(
@@ -1236,6 +1264,11 @@ async fn handle_board_state(
         seat.session_id = None;
         seat.worktree = None;
     }
+    for sprint in &mut snap.kanban_sprints {
+        for card in sprint.cards.values_mut() {
+            card.pinned_resources.clear();
+        }
+    }
     Ok(Json(snap))
 }
 
@@ -1450,6 +1483,15 @@ const BOARD_HTML: &str = r#"<!doctype html>
   <div id="kpis" class="kpis"></div>
   <div id="sprint-tabs" class="tabs"></div>
   <div id="kanban" class="kanban-grid"></div>
+  <section class="panel" aria-label="Sprint retrospective">
+    <h2>Retrospective</h2>
+    <div id="retro"></div>
+    <details><summary>Review playbook</summary>
+      Verify independent approvals on the final patch. After a base sync, keep verdicts only
+      for an unchanged patch and rerun CI on the new head. Investigate out-of-band merges.
+      The cycle clock runs from registration to the first merge observation.
+    </details>
+  </section>
 
   <div class="section-grid">
     <div class="panel">
@@ -1533,6 +1575,14 @@ const BOARD_HTML: &str = r#"<!doctype html>
           allCards.push({ ...cardsObj[k], _scope: sp.scope, _ver: sp.version });
         }
       }
+      const stats = ACTIVE_SPRINT === 'ALL' ? SNAP.retro?.overall : SNAP.retro?.sprints?.[ACTIVE_SPRINT];
+      const rate = (x,n) => n ? Math.round(100*x/n)+'% ('+x+'/'+n+')' : 'no samples';
+      document.getElementById('retro').textContent = stats
+        ? [stats.timed ? 'Mean cycle '+(stats.total_cycle_ms/stats.timed/60000).toFixed(1)+' min ('+stats.timed+' timed)' : 'No timed merges',
+           'Patch retained '+rate(stats.preserved,stats.syncs),
+           'Four-eye pass '+rate(stats.four_eye_pass, stats.merged),
+           'Conforming '+rate(stats.conforming, stats.merged)].join('   ·   ')
+        : 'No linked PR evidence for this sprint.';
       const doneAll = allCards.filter(c => c.state === 'done').length;
       const activeSeats = (SNAP.teams || []).filter(t => t.state === 'active' || t.state === 'idle').length;
       const openCircuits = (SNAP.pr_circuits || []).filter(c => c.status !== 'merged' && c.status !== 'abandoned').length;

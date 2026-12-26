@@ -261,6 +261,15 @@ fn c4_i3_verbatim_patch_id_preserves_reviews_on_clean_rebase_and_detects_indent_
         );
     }
 
+    let stats = store.status_snapshot(1_200).expect("retro").retro.overall;
+    assert_eq!((stats.preserved, stats.syncs), (5, 5));
+    assert_eq!((stats.merged, stats.four_eye_pass, stats.timed), (0, 0, 0));
+    store
+        .sync_pr_head(202, SHA_HEAD_3, SHA_BASE_1, DIFF_B, 1_500)
+        .expect("changed patch");
+    let changed = store.status_snapshot(1_600).expect("retro").retro.overall;
+    assert_eq!((changed.preserved, changed.syncs), (5, 6));
+
     // Stale CI for old SHA_HEAD_1 is rejected and never moves head_sha (N2).
     let stale_err = store
         .record_pr_ci(202, SHA_HEAD_1, "success", 2_000)
@@ -1112,4 +1121,44 @@ fn random_history_reference_oracle_fuzz_200_traces() {
             assert_eq!(permit.is_ok(), oracle_can_merge);
         }
     }
+}
+
+#[test]
+fn pinned_resource_oracle_survives_sparse_updates_and_database_reopen() {
+    use teamloom_symphony::KanbanCard;
+    let tmp = TempDir::new().expect("tempdir");
+    let db = tmp.path().join("pins.sqlite");
+    let shared = tmp.path().join("sh");
+    let mut store = setup_roster(&db, &shared);
+    let states = [
+        "active", "done", "review", "blocked", "todo", "canceled", "backlog",
+    ];
+    for step in 0..200_u64 {
+        let state = states[(step * 11 % 7) as usize];
+        let mut card: KanbanCard = serde_json::from_value(serde_json::json!({
+            "state":state,"card_id":"resources","title":"Keep inputs"
+        }))
+        .expect("card");
+        if step == 0 {
+            card.pinned_resources.push("builds/job".into());
+        }
+        store
+            .apply_kanban_sprint("wave", Some(step), vec![card], "pm-header-01", 2_000 + step)
+            .expect("save");
+        if step % 23 == 0 {
+            drop(store);
+            store = TeamLoomStore::open(&db, &shared, None).expect("reopen");
+        }
+        assert_eq!(
+            store.check_cleanable("builds/job/data").is_ok(),
+            matches!(state, "done" | "canceled")
+        );
+    }
+    drop(store);
+    rusqlite::Connection::open(&db)
+        .expect("db")
+        .execute("UPDATE kanban_sprints SET sprint_json='{}'", [])
+        .expect("damage snapshot");
+    let store = TeamLoomStore::open(&db, &shared, None).expect("open");
+    assert!(store.check_cleanable("builds").is_err());
 }

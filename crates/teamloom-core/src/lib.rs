@@ -2,6 +2,8 @@
 
 pub mod error;
 pub mod guard;
+pub mod resources;
+pub mod retro;
 pub mod runtime;
 pub mod sdk;
 pub mod store;

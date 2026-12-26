@@ -12,5 +12,6 @@ pub mod durable;
 pub mod journal;
 pub mod kanban_cas;
 pub mod pair_pact;
+pub mod resources;
 pub mod seat_handoff;
 pub mod symphony;
