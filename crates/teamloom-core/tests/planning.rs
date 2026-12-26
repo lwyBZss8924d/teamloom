@@ -293,6 +293,17 @@ fn heterogeneous_previews_keep_briefs_out_of_argv_and_reject_option_injection() 
         assert!(!cmd.argv.join(" ").contains("$(sample)"));
         assert!(!cmd.argv.join(" ").contains("--dangerously"));
     }
+    assert!(commands[0].argv.iter().any(|a| a == "--no-subagents"));
+    lanes[0]["session_id"] = json!("existing");
+    lanes[1]["session_id"] = json!("second");
+    let resumed = plan(&lanes).expect("resume");
+    assert_eq!(
+        resumed[0].argv,
+        ["codex", "exec", "resume", "existing", "-"]
+    );
+    let remote = resumed[1].argv.last().expect("remote");
+    assert!(remote.contains("'exec' 'resume' 'second' '-'"));
+    assert!(!remote.contains("--service-tier") && !remote.contains("--no-subagents"));
     lanes[5]["cloud_env"] = Value::Null;
     assert!(plan(&lanes).is_err());
     lanes[5]["cloud_env"] = json!("alternate");

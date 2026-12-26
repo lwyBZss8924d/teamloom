@@ -95,7 +95,7 @@ for a fresh Cloud session. Each selects its own installed CLI and uses
 Real execution can consume provider resources.
 
 TeamLoom passes a single-pass, no-workflows directive to every client and uses
-the native no-subagents option on local Codex. The directive is guidance, not
+the native no-subagents option on fresh Codex threads. Resumes inherit the existing session configuration. The directive is guidance, not
 a sandbox. Briefs travel through stdin, with AgY receiving its prompt argument
 on the target. Child output is discarded. Keep reports in the authorized
 workspace. The command returns per-team process outcomes. Only `process_ok`

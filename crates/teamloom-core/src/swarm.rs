@@ -136,22 +136,23 @@ impl Lane {
 
         let client = match self.client {
             ClientKind::Codex | ClientKind::CodexTest => {
-                let mut args = vec![
-                    self.client.as_str(),
-                    "exec",
-                    "--no-subagents",
-                    "--model",
-                    "gpt-6.3-astra",
-                    "--effort",
-                    "max",
-                    "--service-tier",
-                    "default",
-                ];
                 if let Some(id) = &self.session_id {
-                    args.extend(["resume", id]);
+                    // Resume inherits the native profile. New-thread-only options fail parsing.
+                    vec![self.client.as_str(), "exec", "resume", id, "-"]
+                } else {
+                    vec![
+                        self.client.as_str(),
+                        "exec",
+                        "--no-subagents",
+                        "--model",
+                        "gpt-6.3-astra",
+                        "--effort",
+                        "max",
+                        "--service-tier",
+                        "default",
+                        "-",
+                    ]
                 }
-                args.push("-");
-                args
             }
             ClientKind::CodexCloud | ClientKind::CodexTestCloud => vec![
                 self.client.executable(),
