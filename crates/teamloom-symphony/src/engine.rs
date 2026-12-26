@@ -9,7 +9,7 @@ use teamloom_formal::kanban_cas::{
     KanbanCasError,
 };
 use teamloom_formal::symphony::{
-    check_dispatch_eligibility, derive_pr_symphony_phase, CapacityCeilings, OccupancySnapshot,
+    check_dispatch_eligibility, effective_issue_phase, CapacityCeilings, OccupancySnapshot,
     ProjectMode, SymphonyError, SymphonyIssueState, SymphonyPhase, SymphonyStage,
 };
 
@@ -62,7 +62,7 @@ pub struct SymphonyWorkItem {
     /// Server-recorded claim start timestamp in milliseconds for wall-clock budget accounting.
     #[serde(default)]
     pub claimed_at_ms: Option<u64>,
-    /// Upstream `issue_id` dependencies that must reach `Accepted` before dispatch.
+    /// Upstream issue IDs requiring acceptance, or `scope/card` keys requiring `done`.
     pub dependencies: Vec<String>,
     /// Whether points are currently credited.
     pub accepted: bool,
@@ -73,7 +73,7 @@ impl SymphonyWorkItem {
     pub fn to_formal(&self, linked_circuit: Option<CircuitState>) -> SymphonyIssueState {
         let effective_phase = compute_effective_phase(self, linked_circuit);
         SymphonyIssueState {
-            is_pr_kind: self.is_pr_kind,
+            is_pr_kind: self.is_pr_kind || self.linked_pr.is_some(),
             phase: effective_phase,
             stage: self.stage,
             builder_pool: self.builder_pool,
@@ -92,12 +92,11 @@ pub fn compute_effective_phase(
     item: &SymphonyWorkItem,
     linked_circuit: Option<CircuitState>,
 ) -> SymphonyPhase {
-    if item.is_pr_kind {
-        if let Some(circuit) = linked_circuit {
-            return derive_pr_symphony_phase(item.stored_phase, circuit);
-        }
-    }
-    item.stored_phase
+    effective_issue_phase(
+        item.stored_phase,
+        item.is_pr_kind || item.linked_pr.is_some(),
+        linked_circuit,
+    )
 }
 
 /// Evaluate whether `item` is eligible to be offered/claimed under `teamloom_formal::symphony`.

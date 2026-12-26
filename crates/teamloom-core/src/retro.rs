@@ -24,6 +24,12 @@ pub struct Wave {
     pub timed: u64,
     /// Sum of registration to first merge observation durations.
     pub total_cycle_ms: u64,
+    /// Recorded objection rounds across all circuits.
+    pub objections: u64,
+    /// Merges with a last review at or before observation.
+    pub reviewed: u64,
+    /// Sum of elapsed time from the last recorded review to observing the merge.
+    pub total_after_review_ms: u64,
 }
 
 /// All circuits and per-sprint views. A PR linked from several cards counts once per view.
@@ -50,7 +56,8 @@ impl Retro {
              SELECT subject, min(created_ms) FILTER (WHERE action='register_pr_circuit'),
                     min(created_ms) FILTER (WHERE action='observe_pr_merge'),
                     count(kept) FILTER (WHERE action='sync_pr_head'),
-                    count(*) FILTER (WHERE action='sync_pr_head' AND kept=1)
+                    count(*) FILTER (WHERE action='sync_pr_head' AND kept=1),
+                    max(created_ms) FILTER (WHERE action='record_pr_review')
              FROM history GROUP BY subject",
         )?;
         let times = query
@@ -65,6 +72,10 @@ impl Retro {
                     row.get::<_, String>(0)?,
                     (
                         start.zip(end).and_then(|(a, b)| b.checked_sub(a)),
+                        row.get::<_, Option<i64>>(5)?
+                            .and_then(|ms| u64::try_from(ms).ok())
+                            .zip(end)
+                            .and_then(|(a, b)| b.checked_sub(a)),
                         u64::try_from(row.get::<_, i64>(3)?).unwrap_or_default(),
                         u64::try_from(row.get::<_, i64>(4)?).unwrap_or_default(),
                     ),
@@ -79,11 +90,12 @@ impl Retro {
             }
         }
         for pr in circuits {
-            let (duration, syncs, preserved) = times
+            let (duration, after_review, syncs, preserved) = times
                 .get(&pr.pr_number.to_string())
                 .copied()
                 .unwrap_or_default();
             let add = |wave: &mut Wave| {
+                wave.objections += u64::from(pr.objection_count);
                 wave.syncs += syncs;
                 wave.preserved += preserved;
                 if pr.status == "merged" {
@@ -97,6 +109,10 @@ impl Retro {
                             && pr.delivery_team.is_some()
                             && pr.verifier_team != pr.delivery_team,
                     );
+                    if let Some(ms) = after_review {
+                        wave.reviewed += 1;
+                        wave.total_after_review_ms = wave.total_after_review_ms.saturating_add(ms);
+                    }
                     if let Some(ms) = duration {
                         wave.timed += 1;
                         wave.total_cycle_ms = wave.total_cycle_ms.saturating_add(ms);

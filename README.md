@@ -1,19 +1,15 @@
 # teamloom
 
-**teamloom: a PM control plane for persistent agent teams, with duplex A2A, unified Symphony Kanban orchestration, and formally verified delivery rules.**
+TeamLoom coordinates coding agents across hosts. Use the CLI to assign work,
+exchange durable messages, review patches and reconcile repository outcomes.
+Use the board to follow progress.
 
-> Note: `teamloom` is an orchestration control plane for persistent AI coding-agent teams and is unrelated to the [`tokio-rs/loom`](https://github.com/tokio-rs/loom) concurrency permutation testing library.
-
-## Overview
-
-`teamloom` weaves persistent heterogeneous AI Engineer CLI threads (`claude`, `agy`, `codex`, `codex-test`, `codex-cloud`) across local and SSH hosts into a disciplined, low-friction software delivery system without micromanagement tax or infinite PR gate loops:
-
-- **Formally Verified Governance Kernel ([`crates/teamloom-formal`](crates/teamloom-formal))**: 100% proved with [Verus](https://github.com/verus-lang/verus) (`94 verified, 0 errors`, `--no-cheating`, zero `requires` preconditions on exported functions, reachability witnesses, and mutation negative controls).
-- **Multi-Host Heterogeneous CLI Swarm Composer ([`crates/teamloom-core`](crates/teamloom-core))**: Manages persistent background daemon threads over `Tern` (`tern wait --until idle=MS`) and `tmux` across local and SSH hosts, with per-seat Bearer credentials and monotonic epoch-fenced `pm-header` / `pm-pair` quota handoffs.
-- **English-Only Duplex A2A Queue & Shared Artifacts**: Structured, non-interactive agent-to-agent messaging with role-seat addressing, sender-scoped idempotency, crash-safe visibility leases, SHA-256 immutable shared artifacts, secret/control-character/flag-injection guards, and `Result`-settled dispatches.
-- **Unified Symphony Orchestrator & CAS Scrum Kanban ([`crates/teamloom-symphony`](crates/teamloom-symphony))**: `WORKFLOW.md` policy loader, isolated per-issue worktree paths, single-truth 7-phase PR projection derived directly from the PR circuit (`Prepare -> Join -> Review -> Ci -> Merge -> Lab -> Accept`), builder/reviewer pool separation, lease-timeout `Uncertain` fencing, and compare-and-set Scrum Kanban boards.
-- **Durable Signals & Replay-Safe SDK**: Synthesizes `@earendil-works/pi-durable` early-signal buffering, single-use signal keys, `restart_limit` fault breaking, and `args_hash` Code-Mode step journaling (`pm_scrum`, `dynamic_teamwork`, `durable_step`).
-- **HTTP Control Plane, Paired Web Cockpit & Native Tern Plugin ([`crates/teamloom-server`](crates/teamloom-server), [`plugins/tern-teamloom`](plugins/tern-teamloom))**: Authenticated Axum REST API, 12-hex one-time CLI-approved read-only `/board` web cockpit, native Tern Luau block, and portable Agent Skills ([`skills/`](skills/)).
+- [Plan and run a dependency graph](docs/PLANNING.md) for Codex, Codex Test, Claude and AgY.
+- [Configure optional Tern wakeups](docs/WAKE-RELAY.md) while keeping the inbox durable.
+- [Set up reviews, merge recovery and a read-only board](docs/SPEC.md).
+- [Inspect verified state transitions](docs/FORMAL-PROOFS.md). The proof boundary
+  excludes SQLite, Git, transport, terminals and external client behavior.
+- [Check a release](docs/RELEASE-CHECKS.md) or [see the roadmap](docs/ROADMAP.md).
 
 ## Workspace Layout
 
@@ -24,6 +20,7 @@
 - `crates/teamloom-cli` — `teamloom` single-binary CLI.
 - `plugins/tern-teamloom` — Native `--!strict` Luau cockpit block for the Tern terminal.
 - `skills/{teamloom,pm-scrum,dynamic-teamwork}` — Portable `SKILL.md` packages for AI Engineer CLIs.
+- [Optional Tern wake relay](docs/WAKE-RELAY.md) — configure trusted local or SSH routes for pending A2A notices and bounded stream recovery.
 - `docs/{SPEC.md,FORMAL-PROOFS.md}` — Constitutional specification and formal proof matrix.
 - `CONTRIBUTING.md` & `AGENTS.md` — 3-Stage Verus Formal-First & [Google Rust Style Guide](https://google.github.io/styleguide/rustguide.html) collaboration contracts.
 
@@ -58,7 +55,7 @@ cargo test-all
 ```sh
 export TEAMLOOM_OPERATOR_TOKEN="$(openssl rand -hex 24)"
 
-# Register PM-Header, PM-Pair, Builder, and Independent Reviewers
+# Register a header, pair and builder in a new private workspace
 cargo run -p teamloom-cli -- swarm upsert --team pm-header-main --role pm-header --host workstation --client agy
 cargo run -p teamloom-cli -- swarm upsert --team pm-pair-judge --role pm-pair --host worker-01 --client claude
 cargo run -p teamloom-cli -- swarm upsert --team builder-core --role builder --host worker-01 --client claude

@@ -1,10 +1,13 @@
 //! Authenticated Axum HTTP control plane and read-only Web Kanban & Swarm Cockpit (`/board`).
 
+mod board;
+pub use board::{serve_split, viewer_router};
+
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use axum::extract::{DefaultBodyLimit, Query, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
@@ -16,8 +19,36 @@ use teamloom_core::store::{
 };
 use teamloom_core::TeamLoomError;
 use teamloom_formal::durable::WaitPolicy;
-use teamloom_formal::symphony::CapacityCeilings;
+use teamloom_formal::kanban_cas::allow_board_read;
+use teamloom_symphony::WorkflowPolicy;
 use teamloom_symphony::{KanbanCard, SymphonyPoolSpec, SymphonyWorkItem};
+
+/// Start at most one background task per explicitly configured route. Dropping the
+/// returned set cancels polling. No HTTP request is allowed to supply the SSH destination.
+pub fn start_wake_relay(
+    store: Arc<TeamLoomStore>,
+    config: &[u8],
+) -> Result<tokio::task::JoinSet<()>, TeamLoomError> {
+    let routes = teamloom_core::store::wake::WakeRoute::parse_routes(config)?;
+    let mut tasks = tokio::task::JoinSet::new();
+    for route in routes {
+        let store = Arc::clone(&store);
+        tasks.spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                let db = Arc::clone(&store);
+                let target = route.clone();
+                if !matches!(
+                    tokio::task::spawn_blocking(move || target.poll(&db)).await,
+                    Ok(Ok(_))
+                ) {
+                    eprintln!("terminal relay could not finish a poll");
+                }
+            }
+        });
+    }
+    Ok(tasks)
+}
 
 /// Shared HTTP server state.
 #[derive(Clone)]
@@ -26,15 +57,75 @@ pub struct AppState {
     pub store: Arc<TeamLoomStore>,
 }
 
+/// HTTP compare-and-set precondition for a leadership term.
+pub const EXPECTED_EPOCH: &str = "x-teamloom-expected-epoch";
+
+impl AppState {
+    // Parse a request-local pin. SQLite compares it in the same transaction as each write.
+    fn for_mutation(&self, headers: &HeaderMap) -> Result<Self, ApiError> {
+        let mut values = headers.get_all(EXPECTED_EPOCH).iter();
+        let Some(value) = values.next() else {
+            if self.store.operator_epoch_required()
+                && headers.contains_key(header::AUTHORIZATION)
+                && !self.store.is_repository_token(bearer_token(headers)?)
+                && require_bearer(self, headers)?.is_operator
+            {
+                return Err(TeamLoomError::Conflict(
+                    "operator mutation requires --expected-epoch".into(),
+                )
+                .into());
+            }
+            return Ok(self.clone());
+        };
+        let expected = value
+            .to_str()
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|_| values.next().is_none())
+            .ok_or_else(|| {
+                TeamLoomError::InvalidInput("expected one numeric leader epoch".into())
+            })?;
+        let mut state = self.clone();
+        state.store = Arc::new(self.store.with_expected_epoch(expected));
+        Ok(state)
+    }
+}
+
+impl axum::extract::FromRequestParts<Self> for AppState {
+    type Rejection = Response;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &Self,
+    ) -> Result<Self, Self::Rejection> {
+        state
+            .for_mutation(&parts.headers)
+            .map_err(IntoResponse::into_response)
+    }
+}
+
 /// Build the complete `axum::Router` for `teamloom-server`.
 pub fn build_router(store: Arc<TeamLoomStore>) -> Router {
+    build_router_with_board_policy(store, false)
+}
+
+/// Configure read-only board access. Unpaired LAN reads also require a trusted TCP peer.
+pub fn build_router_with_board_policy(
+    store: Arc<TeamLoomStore>,
+    allow_unauthenticated_lan_board: bool,
+) -> Router {
     let state = AppState { store };
     Router::new()
         .route("/health", get(handle_health))
+        .route("/", get(handle_board_html))
         .route("/board", get(handle_board_html))
         .route("/api/board/pair", post(handle_board_pair))
         .route("/api/board/approve", post(handle_board_approve))
-        .route("/api/board/state", get(handle_board_state))
+        .route(
+            "/api/board/state",
+            get(handle_board_state)
+                .layer(Extension(board::AllowLan(allow_unauthenticated_lan_board))),
+        )
         .route("/api/status", get(handle_status))
         .route("/api/retro", get(handle_retro))
         .route("/api/events", get(handle_events))
@@ -68,6 +159,7 @@ pub fn build_router(store: Arc<TeamLoomStore>) -> Router {
         )
         .route("/api/scrum/merge-permit", post(handle_merge_permit))
         .route("/api/scrum/observe-merge", post(handle_observe_merge))
+        .route("/api/scrum/merge-result", post(handle_merge_result))
         .route("/api/scrum/abandon", post(handle_abandon))
         .route("/api/scrum/cycle", post(handle_scrum_cycle))
         .route(
@@ -84,8 +176,15 @@ pub fn build_router(store: Arc<TeamLoomStore>) -> Router {
         )
         .route("/api/kanban/sprints", get(handle_list_kanban))
         .route("/api/kanban/apply", post(handle_apply_kanban))
-        .route("/api/symphony/pools", post(handle_upsert_pool))
+        .route("/api/kanban/project", post(handle_bind_project))
+        .route(
+            "/api/symphony/pools",
+            get(handle_pools).post(handle_upsert_pool),
+        )
+        .route("/api/symphony/next", get(handle_next))
+        .route("/api/symphony/evo-trend", get(handle_evo_trend))
         .route("/api/symphony/issues", post(handle_upsert_issue))
+        .route("/api/symphony/edit-issue", post(handle_edit_issue))
         .route("/api/symphony/claim", post(handle_claim_issue))
         .route("/api/symphony/complete-phase", post(handle_complete_phase))
         .route("/api/symphony/sweep-timeouts", post(handle_sweep_timeouts))
@@ -98,10 +197,23 @@ pub fn build_router(store: Arc<TeamLoomStore>) -> Router {
 
 /// Bind `addr` and serve `teamloom-server` until SIGINT/cancellation.
 pub async fn serve(addr: SocketAddr, store: Arc<TeamLoomStore>) -> Result<(), TeamLoomError> {
+    serve_with_board_policy(addr, store, false).await
+}
+
+/// Serve with explicit direct LAN board access policy, independent of the bind address.
+pub async fn serve_with_board_policy(
+    addr: SocketAddr,
+    store: Arc<TeamLoomStore>,
+    allow_unauthenticated_lan_board: bool,
+) -> Result<(), TeamLoomError> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, build_router(store))
-        .await
-        .map_err(TeamLoomError::from)
+    let app = build_router_with_board_policy(store, allow_unauthenticated_lan_board);
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
+    .map_err(TeamLoomError::from)
 }
 
 struct ApiError(TeamLoomError);
@@ -125,7 +237,7 @@ impl IntoResponse for ApiError {
     }
 }
 
-fn require_bearer(state: &AppState, headers: &HeaderMap) -> Result<AuthenticatedCaller, ApiError> {
+fn bearer_token(headers: &HeaderMap) -> Result<&str, ApiError> {
     let Some(raw) = headers.get(header::AUTHORIZATION) else {
         return Err(TeamLoomError::Unauthorized("missing Authorization header".to_string()).into());
     };
@@ -137,7 +249,42 @@ fn require_bearer(state: &AppState, headers: &HeaderMap) -> Result<Authenticated
     let Some(tok) = val.strip_prefix("Bearer ") else {
         return Err(TeamLoomError::Unauthorized("expected Bearer token".to_string()).into());
     };
-    Ok(state.store.authenticate_token(tok.trim())?)
+    Ok(tok.trim())
+}
+
+fn require_bearer(state: &AppState, headers: &HeaderMap) -> Result<AuthenticatedCaller, ApiError> {
+    Ok(state.store.authenticate_token(bearer_token(headers)?)?)
+}
+
+fn require_repository(
+    state: &AppState,
+    headers: &HeaderMap,
+    action: &str,
+) -> Result<TeamLoomStore, ApiError> {
+    let token = bearer_token(headers)?;
+    state
+        .store
+        .repository_reporter(token)
+        .map_err(|err| match err {
+            TeamLoomError::Forbidden(_) => ApiError(TeamLoomError::Forbidden(format!(
+                "repository credential required for {action}"
+            ))),
+            other => ApiError(other),
+        })
+}
+
+fn require_own_seat(
+    state: &AppState,
+    caller: &AuthenticatedCaller,
+    claimed: &str,
+) -> Result<(), ApiError> {
+    if !teamloom_formal::repository::is_own_seat(
+        caller.is_operator,
+        caller.bound_team_name.as_deref() == Some(claimed),
+    ) {
+        return Err(TeamLoomError::Forbidden("a seat must sign its own result".into()).into());
+    }
+    enforce_actor_matches_caller(state, caller, Some(claimed))
 }
 
 fn require_operator(caller: &AuthenticatedCaller, action: &str) -> Result<(), ApiError> {
@@ -265,7 +412,7 @@ struct UpsertSeatReq {
 }
 
 async fn handle_upsert_seat(
-    State(state): State<AppState>,
+    state: AppState,
     headers: HeaderMap,
     Json(req): Json<UpsertSeatReq>,
 ) -> Result<impl IntoResponse, ApiError> {
@@ -337,7 +484,7 @@ struct HandoffReq {
 }
 
 async fn handle_handoff(
-    State(state): State<AppState>,
+    state: AppState,
     headers: HeaderMap,
     Json(req): Json<HandoffReq>,
 ) -> Result<impl IntoResponse, ApiError> {
@@ -367,55 +514,15 @@ async fn handle_handoff(
 }
 
 async fn handle_a2a_send(
-    State(state): State<AppState>,
+    state: AppState,
     headers: HeaderMap,
     Json(req): Json<SendA2aRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     let caller = require_bearer(&state, &headers)?;
-    enforce_actor_matches_caller(&state, &caller, Some(&req.from_team))?;
+    require_own_seat(&state, &caller, &req.from_team)?;
     let now = now_epoch_ms();
     let rec = state.store.send_a2a(req, now)?;
-    if rec.wake_pending && rec.target_kind == "team" {
-        let store_bg = state.store.clone();
-        let target_team = rec.target_value.clone();
-        let sender_team = rec.from_team.clone();
-        let msg_id = rec.msg_id.clone();
-        tokio::task::spawn_blocking(move || {
-            if let Ok(seats) = store_bg.list_seats(now) {
-                if let Some(seat) = seats.into_iter().find(|s| s.team_name == target_team) {
-                    if let Some(pane) = seat.pane_id {
-                        let transport = if matches!(seat.host.as_str(), "localhost" | "127.0.0.1") {
-                            teamloom_core::runtime::HostTransport::Local
-                        } else {
-                            teamloom_core::runtime::HostTransport::Ssh { target: seat.host }
-                        };
-                        let ctrl = teamloom_core::runtime::RuntimeController;
-                        let delivered = ctrl
-                            .inject_wake_notice(
-                                &transport,
-                                teamloom_core::runtime::MultiplexerKind::Tern,
-                                &pane,
-                                &target_team,
-                                &sender_team,
-                                &msg_id,
-                            )
-                            .unwrap_or(false)
-                            || ctrl
-                                .inject_wake_notice(
-                                    &transport,
-                                    teamloom_core::runtime::MultiplexerKind::Tmux,
-                                    &pane,
-                                    &target_team,
-                                    &sender_team,
-                                    &msg_id,
-                                )
-                                .unwrap_or(false);
-                        let _ = store_bg.record_wake_attempt(&msg_id, delivered);
-                    }
-                }
-            }
-        });
-    }
+    // Terminal I/O is reserved to the optional server relay with operator-pinned routes.
     Ok(Json(rec))
 }
 
@@ -428,7 +535,7 @@ struct InboxQuery {
 }
 
 async fn handle_a2a_inbox(
-    State(state): State<AppState>,
+    state: AppState,
     headers: HeaderMap,
     Query(q): Query<InboxQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
@@ -461,12 +568,12 @@ struct AckReq {
 }
 
 async fn handle_a2a_ack(
-    State(state): State<AppState>,
+    state: AppState,
     headers: HeaderMap,
     Json(req): Json<AckReq>,
 ) -> Result<impl IntoResponse, ApiError> {
     let caller = require_bearer(&state, &headers)?;
-    enforce_actor_matches_caller(&state, &caller, Some(&req.actor_team))?;
+    require_own_seat(&state, &caller, &req.actor_team)?;
     let rec = state
         .store
         .ack_a2a(&req.msg_id, &req.actor_team, now_epoch_ms())?;
@@ -480,7 +587,7 @@ struct ArtifactPutReq {
 }
 
 async fn handle_artifact_put(
-    State(state): State<AppState>,
+    state: AppState,
     headers: HeaderMap,
     Json(req): Json<ArtifactPutReq>,
 ) -> Result<impl IntoResponse, ApiError> {
@@ -517,8 +624,11 @@ struct RegisterCircuitReq {
     pr_number: u32,
     caller_team: Option<String>,
     owner_team: String,
+    verifier_team: Option<String>,
+    delivery_team: Option<String>,
     head_sha: String,
     base_sha: String,
+    #[serde(default)]
     diff_text: String,
     initial_objections: Option<u32>,
     default_max_objections: Option<u32>,
@@ -527,7 +637,7 @@ struct RegisterCircuitReq {
 }
 
 async fn handle_register_circuit(
-    State(state): State<AppState>,
+    state: AppState,
     headers: HeaderMap,
     Json(req): Json<RegisterCircuitReq>,
 ) -> Result<impl IntoResponse, ApiError> {
@@ -552,7 +662,16 @@ async fn handle_register_circuit(
         )
         .into());
     }
-    let rec = state.store.register_pr_circuit(
+    let reviewers = match (req.verifier_team.as_deref(), req.delivery_team.as_deref()) {
+        (None, None) => None,
+        (Some(v), Some(d)) => Some((v, d)),
+        _ => {
+            return Err(
+                TeamLoomError::InvalidInput("specify both review assignments".into()).into(),
+            )
+        }
+    };
+    let rec = state.store.register_pr_with_reviewers(
         req.pr_number,
         req.caller_team.as_deref(),
         caller.is_operator,
@@ -565,6 +684,7 @@ async fn handle_register_circuit(
         req.requested_max_objections,
         max_grants,
         now_epoch_ms(),
+        reviewers,
     )?;
     Ok(Json(rec))
 }
@@ -583,17 +703,17 @@ struct SyncHeadReq {
     pr_number: u32,
     new_head_sha: String,
     new_base_sha: String,
+    #[serde(default)]
     diff_text: String,
 }
 
 async fn handle_sync_head(
-    State(state): State<AppState>,
+    state: AppState,
     headers: HeaderMap,
     Json(req): Json<SyncHeadReq>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = require_bearer(&state, &headers)?;
-    require_operator(&caller, "sync-head")?;
-    let rec = state.store.sync_pr_head(
+    let repository = require_repository(&state, &headers, "sync-head")?;
+    let rec = repository.sync_pr_head(
         req.pr_number,
         &req.new_head_sha,
         &req.new_base_sha,
@@ -611,19 +731,20 @@ struct RecordCiReq {
 }
 
 async fn handle_record_ci(
-    State(state): State<AppState>,
+    state: AppState,
     headers: HeaderMap,
     Json(req): Json<RecordCiReq>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = require_bearer(&state, &headers)?;
-    require_operator(&caller, "record-ci")?;
-    let rec = state.store.record_pr_ci(
+    let repository = require_repository(&state, &headers, "record-ci")?;
+    let (rec, check) = repository.record_pr_ci_with_check(
         req.pr_number,
         &req.target_head_sha,
         &req.ci_state,
         now_epoch_ms(),
     )?;
-    Ok(Json(rec))
+    let mut payload = serde_json::json!(rec);
+    payload["repository_check"] = serde_json::json!(check);
+    Ok(Json(payload))
 }
 
 #[derive(Deserialize)]
@@ -633,21 +754,24 @@ struct RecordReviewReq {
     reviewer_team: String,
     target_patch_hash: String,
     verdict: String,
+    #[serde(alias = "report_sha256")]
+    report: Option<String>,
 }
 
 async fn handle_record_review(
-    State(state): State<AppState>,
+    state: AppState,
     headers: HeaderMap,
     Json(req): Json<RecordReviewReq>,
 ) -> Result<impl IntoResponse, ApiError> {
     let caller = require_bearer(&state, &headers)?;
-    enforce_actor_matches_caller(&state, &caller, Some(&req.reviewer_team))?;
-    let rec = state.store.record_pr_review(
+    require_own_seat(&state, &caller, &req.reviewer_team)?;
+    let rec = state.store.record_pr_review_with_report(
         req.pr_number,
         req.is_delivery_gate,
         &req.reviewer_team,
         &req.target_patch_hash,
         &req.verdict,
+        req.report.as_deref(),
         now_epoch_ms(),
     )?;
     Ok(Json(rec))
@@ -661,7 +785,7 @@ struct JudgeGrantReq {
 }
 
 async fn handle_judge_grant(
-    State(state): State<AppState>,
+    state: AppState,
     headers: HeaderMap,
     Json(req): Json<JudgeGrantReq>,
 ) -> Result<impl IntoResponse, ApiError> {
@@ -686,7 +810,7 @@ struct JudgeResidualsReq {
 }
 
 async fn handle_judge_accept_residuals(
-    State(state): State<AppState>,
+    state: AppState,
     headers: HeaderMap,
     Json(req): Json<JudgeResidualsReq>,
 ) -> Result<impl IntoResponse, ApiError> {
@@ -704,20 +828,48 @@ async fn handle_judge_accept_residuals(
 }
 
 #[derive(Deserialize)]
+struct MergeResultReq {
+    pr_number: u32,
+    head_sha: String,
+    permit_id: String,
+    result: teamloom_core::store::permit::MergeResult,
+}
+
+async fn handle_merge_result(
+    state: AppState,
+    headers: HeaderMap,
+    Json(req): Json<MergeResultReq>,
+) -> Result<impl IntoResponse, ApiError> {
+    let repository = require_repository(&state, &headers, "merge-result")?;
+    repository.record_merge_result(
+        req.pr_number,
+        &req.head_sha,
+        &req.permit_id,
+        req.result,
+        now_epoch_ms(),
+    )?;
+    Ok(Json(
+        serde_json::json!({"result":req.result,"permit_id":req.permit_id}),
+    ))
+}
+
+#[derive(Deserialize)]
 struct MergePermitReq {
+    head_sha: Option<String>,
     pr_number: u32,
     requester_team: Option<String>,
 }
 
 async fn handle_merge_permit(
-    State(state): State<AppState>,
+    state: AppState,
     headers: HeaderMap,
     Json(req): Json<MergePermitReq>,
 ) -> Result<impl IntoResponse, ApiError> {
     let caller = require_bearer(&state, &headers)?;
     enforce_actor_matches_caller(&state, &caller, req.requester_team.as_deref())?;
-    let rec = state.store.request_merge_permit(
+    let rec = state.store.issue_merge_permit(
         req.pr_number,
+        req.head_sha.as_deref(),
         req.requester_team.as_deref(),
         caller.is_operator,
         now_epoch_ms(),
@@ -733,13 +885,12 @@ struct ObserveMergeReq {
 }
 
 async fn handle_observe_merge(
-    State(state): State<AppState>,
+    state: AppState,
     headers: HeaderMap,
     Json(req): Json<ObserveMergeReq>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let caller = require_bearer(&state, &headers)?;
-    require_operator(&caller, "observe-merge")?;
-    let rec = state.store.observe_pr_merge(
+    let repository = require_repository(&state, &headers, "observe-merge")?;
+    let rec = repository.observe_pr_merge(
         req.pr_number,
         &req.merged_head_sha,
         &req.merge_commit_sha,
@@ -756,7 +907,7 @@ struct AbandonReq {
 }
 
 async fn handle_abandon(
-    State(state): State<AppState>,
+    state: AppState,
     headers: HeaderMap,
     Json(req): Json<AbandonReq>,
 ) -> Result<impl IntoResponse, ApiError> {
@@ -779,7 +930,7 @@ struct ScrumCycleReq {
 }
 
 async fn handle_scrum_cycle(
-    State(state): State<AppState>,
+    state: AppState,
     headers: HeaderMap,
     Json(req): Json<ScrumCycleReq>,
 ) -> Result<impl IntoResponse, ApiError> {
@@ -809,7 +960,7 @@ struct RatifyLawReq {
 }
 
 async fn handle_ratify_law(
-    State(state): State<AppState>,
+    state: AppState,
     headers: HeaderMap,
     Json(req): Json<RatifyLawReq>,
 ) -> Result<Response, ApiError> {
@@ -862,7 +1013,7 @@ struct CreateDurableReq {
 }
 
 async fn handle_create_durable(
-    State(state): State<AppState>,
+    state: AppState,
     headers: HeaderMap,
     Json(req): Json<CreateDurableReq>,
 ) -> Result<impl IntoResponse, ApiError> {
@@ -886,7 +1037,7 @@ struct ParkDurableReq {
 }
 
 async fn handle_park_durable(
-    State(state): State<AppState>,
+    state: AppState,
     headers: HeaderMap,
     Json(req): Json<ParkDurableReq>,
 ) -> Result<impl IntoResponse, ApiError> {
@@ -917,7 +1068,7 @@ struct SignalDurableReq {
 }
 
 async fn handle_signal_durable(
-    State(state): State<AppState>,
+    state: AppState,
     headers: HeaderMap,
     Json(req): Json<SignalDurableReq>,
 ) -> Result<impl IntoResponse, ApiError> {
@@ -942,7 +1093,7 @@ struct RestartDurableReq {
 }
 
 async fn handle_restart_durable(
-    State(state): State<AppState>,
+    state: AppState,
     headers: HeaderMap,
     Json(req): Json<RestartDurableReq>,
 ) -> Result<impl IntoResponse, ApiError> {
@@ -956,7 +1107,7 @@ async fn handle_restart_durable(
 }
 
 async fn handle_dynamic_teamwork(
-    State(state): State<AppState>,
+    state: AppState,
     headers: HeaderMap,
     Json(plan): Json<DynamicTeamworkPlan>,
 ) -> Result<impl IntoResponse, ApiError> {
@@ -972,10 +1123,40 @@ async fn handle_dynamic_teamwork(
 async fn handle_list_kanban(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Query(q): Query<BTreeMap<String, String>>,
 ) -> Result<impl IntoResponse, ApiError> {
     let _caller = require_bearer(&state, &headers)?;
-    let list = state.store.list_kanban_sprints()?;
-    Ok(Json(serde_json::json!({ "sprints": list })))
+    let mut list = state.store.list_kanban_sprints()?;
+    let projects = state.store.list_kanban_projects()?;
+    if let Some(project) = q.get("project") {
+        board::select_project(&projects, &mut list, project)?;
+    }
+    Ok(Json(
+        serde_json::json!({ "sprints": list, "projects": projects }),
+    ))
+}
+
+#[derive(Deserialize)]
+struct BindProjectReq {
+    project: String,
+    #[serde(default)]
+    scopes: Vec<String>,
+    #[serde(default)]
+    freeze: bool,
+}
+
+async fn handle_bind_project(
+    state: AppState,
+    headers: HeaderMap,
+    Json(req): Json<BindProjectReq>,
+) -> Result<impl IntoResponse, ApiError> {
+    let caller = require_bearer(&state, &headers)?;
+    require_operator(&caller, "bind or freeze a Kanban project")?;
+    let project =
+        state
+            .store
+            .bind_kanban_project(&req.project, &req.scopes, req.freeze, now_epoch_ms())?;
+    Ok(Json(project))
 }
 
 #[derive(Deserialize)]
@@ -987,7 +1168,7 @@ struct ApplyKanbanReq {
 }
 
 async fn handle_apply_kanban(
-    State(state): State<AppState>,
+    state: AppState,
     headers: HeaderMap,
     Json(req): Json<ApplyKanbanReq>,
 ) -> Result<impl IntoResponse, ApiError> {
@@ -1029,8 +1210,37 @@ async fn handle_apply_kanban(
     Ok(Json(res))
 }
 
-async fn handle_upsert_pool(
+async fn handle_pools(
     State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    require_bearer(&state, &headers)?;
+    let view = state.store.status_snapshot(now_epoch_ms())?.schedule;
+    Ok(Json(serde_json::json!({ "pools":view.pools })))
+}
+
+async fn handle_next(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    require_bearer(&state, &headers)?;
+    let view = state.store.status_snapshot(now_epoch_ms())?.schedule;
+    Ok(Json(
+        serde_json::json!({ "next":view.next, "offers":view.offers }),
+    ))
+}
+
+async fn handle_evo_trend(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    require_bearer(&state, &headers)?;
+    let view = state.store.status_snapshot(now_epoch_ms())?.schedule;
+    Ok(Json(serde_json::json!({ "trend":view.trend })))
+}
+
+async fn handle_upsert_pool(
+    state: AppState,
     headers: HeaderMap,
     Json(req): Json<SymphonyPoolSpec>,
 ) -> Result<impl IntoResponse, ApiError> {
@@ -1041,14 +1251,40 @@ async fn handle_upsert_pool(
 }
 
 async fn handle_upsert_issue(
-    State(state): State<AppState>,
+    state: AppState,
     headers: HeaderMap,
     Json(req): Json<SymphonyWorkItem>,
 ) -> Result<impl IntoResponse, ApiError> {
     let caller = require_bearer(&state, &headers)?;
     require_operator(&caller, "upsert-symphony-issue")?;
     state.store.upsert_symphony_issue(&req, now_epoch_ms())?;
-    Ok(Json(serde_json::json!({ "ok": true })))
+    let item = state.store.get_symphony_issue(&req.issue_id)?;
+    Ok(Json(serde_json::json!({ "ok": true, "item": item })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EditIssueReq {
+    issue_id: String,
+    expected_version: u64,
+    linked_pr: Option<u32>,
+    weight_points: Option<u32>,
+}
+
+async fn handle_edit_issue(
+    state: AppState,
+    headers: HeaderMap,
+    Json(req): Json<EditIssueReq>,
+) -> Result<impl IntoResponse, ApiError> {
+    let caller = require_bearer(&state, &headers)?;
+    require_operator(&caller, "edit-symphony-issue")?;
+    Ok(Json(state.store.edit_symphony_issue(
+        &req.issue_id,
+        req.expected_version,
+        req.linked_pr,
+        req.weight_points,
+        now_epoch_ms(),
+    )?))
 }
 
 #[derive(Deserialize)]
@@ -1059,20 +1295,13 @@ struct ClaimIssueReq {
 }
 
 async fn handle_claim_issue(
-    State(state): State<AppState>,
+    state: AppState,
     headers: HeaderMap,
     Json(req): Json<ClaimIssueReq>,
 ) -> Result<impl IntoResponse, ApiError> {
     let caller = require_bearer(&state, &headers)?;
     enforce_actor_matches_caller(&state, &caller, Some(&req.holder_team))?;
-    let ceilings = CapacityCeilings {
-        active_per_pool: 4,
-        active_all: 12,
-        open_trees: 16,
-        final_check_wip: 4,
-        merge_queues: 1,
-        lab_slots: 2,
-    };
+    let ceilings = WorkflowPolicy::default().formal_ceilings();
     let (item, phase) = state.store.claim_symphony_issue(
         &req.issue_id,
         &req.holder_team,
@@ -1094,16 +1323,19 @@ struct CompletePhaseReq {
 }
 
 async fn handle_complete_phase(
-    State(state): State<AppState>,
+    state: AppState,
     headers: HeaderMap,
     Json(req): Json<CompletePhaseReq>,
 ) -> Result<impl IntoResponse, ApiError> {
     let caller = require_bearer(&state, &headers)?;
-    let existing = state.store.get_symphony_issue(&req.issue_id)?;
-    enforce_actor_matches_caller(&state, &caller, existing.holder_team.as_deref())?;
-    let item = state.store.complete_symphony_phase(
+    let holder = caller.bound_team_name.as_deref().ok_or_else(|| {
+        TeamLoomError::Forbidden("only the authenticated holder may submit".into())
+    })?;
+    enforce_actor_matches_caller(&state, &caller, Some(holder))?;
+    let item = state.store.complete_symphony_phase_as(
         &req.issue_id,
         req.expected_version,
+        holder,
         req.elapsed_ms.unwrap_or(1_000),
         now_epoch_ms(),
     )?;
@@ -1111,7 +1343,7 @@ async fn handle_complete_phase(
 }
 
 async fn handle_sweep_timeouts(
-    State(state): State<AppState>,
+    state: AppState,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
     let caller = require_bearer(&state, &headers)?;
@@ -1128,13 +1360,14 @@ struct RecoverIssueReq {
 }
 
 async fn handle_recover_issue(
-    State(state): State<AppState>,
+    state: AppState,
     headers: HeaderMap,
     Json(req): Json<RecoverIssueReq>,
 ) -> Result<impl IntoResponse, ApiError> {
     let caller = require_bearer(&state, &headers)?;
     require_pm_or_operator(&caller, "recover-symphony-issue")?;
-    let item = state.store.recover_symphony_issue(
+    let item = state.store.recover_symphony_issue_as(
+        caller.bound_team_name.as_deref().unwrap_or("operator"),
         &req.issue_id,
         req.expected_version,
         req.termination_verified,
@@ -1151,11 +1384,16 @@ struct AcceptIssueReq {
 }
 
 async fn handle_accept_issue(
-    State(state): State<AppState>,
+    state: AppState,
     headers: HeaderMap,
     Json(req): Json<AcceptIssueReq>,
 ) -> Result<impl IntoResponse, ApiError> {
     let caller = require_bearer(&state, &headers)?;
+    if caller.is_operator {
+        return Err(
+            TeamLoomError::Forbidden("only the authenticated holder may accept".into()).into(),
+        );
+    }
     enforce_actor_matches_caller(&state, &caller, Some(&req.reviewer_team))?;
     let (item, pts) = state.store.accept_symphony_issue(
         &req.issue_id,
@@ -1175,13 +1413,14 @@ struct InvalidateIssueReq {
 }
 
 async fn handle_invalidate_issue(
-    State(state): State<AppState>,
+    state: AppState,
     headers: HeaderMap,
     Json(req): Json<InvalidateIssueReq>,
 ) -> Result<impl IntoResponse, ApiError> {
     let caller = require_bearer(&state, &headers)?;
     require_pm_or_operator(&caller, "invalidate-symphony-issue")?;
-    let (item, pts) = state.store.invalidate_symphony_issue(
+    let (item, pts) = state.store.invalidate_symphony_issue_as(
+        caller.bound_team_name.as_deref().unwrap_or("operator"),
         &req.issue_id,
         req.expected_version,
         now_epoch_ms(),
@@ -1195,7 +1434,7 @@ async fn handle_invalidate_issue(
 // 12-Hex Browser-Paired Read-Only Web Kanban & Swarm Cockpit (`/board`)
 // -----------------------------------------------------------------------------
 
-async fn handle_board_pair(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
+async fn handle_board_pair(state: AppState) -> Result<impl IntoResponse, ApiError> {
     let code = state.store.create_board_pairing_code(now_epoch_ms())?;
     Ok(Json(serde_json::json!({
         "code_12hex": code,
@@ -1209,7 +1448,7 @@ struct BoardApproveReq {
 }
 
 async fn handle_board_approve(
-    State(state): State<AppState>,
+    state: AppState,
     headers: HeaderMap,
     Json(req): Json<BoardApproveReq>,
 ) -> Result<impl IntoResponse, ApiError> {
@@ -1233,6 +1472,8 @@ async fn handle_board_approve(
 
 async fn handle_board_state(
     State(state): State<AppState>,
+    Extension(policy): Extension<board::AllowLan>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
     Query(q): Query<BTreeMap<String, String>>,
 ) -> Result<impl IntoResponse, ApiError> {
@@ -1249,27 +1490,20 @@ async fn handle_board_state(
         .or_else(|| q.get("session").cloned())
         .unwrap_or_default();
 
-    if !state
+    let paired = state
         .store
-        .verify_board_session(&cookie_tok, now_epoch_ms())?
-    {
+        .verify_board_session(&cookie_tok, now_epoch_ms())?;
+    let addr = peer.map(|Extension(ConnectInfo(addr))| addr);
+    if !allow_board_read(paired, policy.0, board::peer(addr, &headers)) {
         return Err(TeamLoomError::Unauthorized(
             "unpaired browser session; approve a 12-hex code with `teamloom board approve <code>`"
                 .to_string(),
         )
         .into());
     }
-    let mut snap = state.store.status_snapshot(now_epoch_ms())?;
-    for seat in &mut snap.teams {
-        seat.session_id = None;
-        seat.worktree = None;
-    }
-    for sprint in &mut snap.kanban_sprints {
-        for card in sprint.cards.values_mut() {
-            card.pinned_resources.clear();
-        }
-    }
-    Ok(Json(snap))
+    let snap = state.store.status_snapshot(now_epoch_ms())?;
+    let view = board::snapshot(snap, q.get("project").map(String::as_str))?;
+    Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(view)))
 }
 
 async fn handle_board_html() -> Html<&'static str> {
@@ -1280,6 +1514,7 @@ const BOARD_HTML: &str = r#"<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
+  <meta name="referrer" content="no-referrer" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>teamloom · Scrum KANBAN & Multi-Host Swarm Cockpit</title>
   <style>
@@ -1317,7 +1552,10 @@ const BOARD_HTML: &str = r#"<!doctype html>
       padding-bottom: 14px;
       border-bottom: 1px solid var(--border);
     }
+    header, .brand { flex-wrap: wrap; }
     .brand { display: flex; align-items: center; gap: 12px; }
+    #project { max-width: min(20rem, 80vw); }
+    #all-projects { color: var(--accent); }
     .brand h1 { font-size: 20px; margin: 0; color: var(--text); letter-spacing: -0.2px; }
     .badge {
       display: inline-flex;
@@ -1336,7 +1574,7 @@ const BOARD_HTML: &str = r#"<!doctype html>
     .badge.blue { color: var(--accent); border-color: rgba(88,166,255,0.4); background: rgba(88,166,255,0.1); }
     .badge.purple { color: var(--purple); border-color: rgba(163,113,247,0.4); background: rgba(163,113,247,0.1); }
     .controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-    button, input {
+    button, input, select {
       background: var(--panel-2);
       color: var(--text);
       border: 1px solid var(--border);
@@ -1464,6 +1702,9 @@ const BOARD_HTML: &str = r#"<!doctype html>
       <span class="badge purple mono">Verus Verified</span>
     </div>
     <div class="controls">
+      <a id="all-projects" href="/board" hidden>Show all projects</a>
+      <select id="project" aria-label="Project" onchange="selectProject(this.value)" hidden></select>
+      <span id="archive" class="badge yellow" hidden>Frozen</span>
       <input id="search" placeholder="Filter cards / owner / PR..." oninput="render()" size="24" />
       <button onclick="refresh()">Refresh Now</button>
       <button onclick="togglePair()">Pair Browser</button>
@@ -1474,7 +1715,7 @@ const BOARD_HTML: &str = r#"<!doctype html>
     <h2>12-Hex Read-Only Browser Pairing</h2>
     <div class="controls">
       <button onclick="requestCode()">1. Generate 12-Hex Code</button>
-      <input id="tok" placeholder="2. Paste approved board_session_token" size="44" class="mono" />
+      <input id="tok" type="password" autocomplete="off" placeholder="2. Paste approved board_session_token" size="44" class="mono" />
       <button onclick="saveSession()">3. Save Session</button>
       <span id="pair-msg" class="mono" style="font-size:12px;color:var(--cyan);"></span>
     </div>
@@ -1495,6 +1736,23 @@ const BOARD_HTML: &str = r#"<!doctype html>
 
   <div class="section-grid">
     <div class="panel">
+      <h2>Symphony capacity &amp; next offer</h2>
+      <div id="pool-capacity"></div>
+      <div id="next-offer"></div>
+    </div>
+    <div class="panel">
+      <h2>Sprint trend</h2>
+      <div class="controls">
+        <label>Units <select id="trend-unit" onchange="renderSchedule(SNAP)">
+          <option value="cards">Cards</option><option value="points">Points</option>
+        </select></label>
+        <label>Show <select id="trend-mode" onchange="renderSchedule(SNAP)">
+          <option value="done">Completed</option><option value="left">Remaining</option>
+        </select></label>
+      </div>
+      <div id="evo-trend" style="max-height:280px;overflow:auto"></div>
+    </div>
+    <div class="panel">
       <h2>Anti-Trap PR Gate-Loop Circuits &amp; Symphony Pipeline</h2>
       <div id="circuits-table"></div>
     </div>
@@ -1511,9 +1769,29 @@ const BOARD_HTML: &str = r#"<!doctype html>
   <script>
     let SNAP = null;
     let ACTIVE_SPRINT = 'ALL';
-    let SESSION_PARAM = new URLSearchParams(window.location.search).get('session') || '';
-    if (SESSION_PARAM) {
-      document.cookie = 'teamloom_board=' + encodeURIComponent(SESSION_PARAM) + '; Path=/; SameSite=Lax';
+    const params = new URLSearchParams(window.location.search);
+    const project = params.get('project');
+    if (params.has('session')) {
+      document.cookie = 'teamloom_board=' + encodeURIComponent(params.get('session')) + '; Path=/; SameSite=Lax';
+      params.delete('session');
+      history.replaceState(null, '', location.pathname + (params.size ? '?' + params : ''));
+    }
+    function selectProject(value) {
+      const url = new URL(location.href);
+      if (value) url.searchParams.set('project', value);
+      else url.searchParams.delete('project');
+      location.assign(url);
+    }
+    function showProjects() {
+      const select = document.getElementById('project');
+      const groups = SNAP.kanban_projects || [];
+      select.hidden = groups.length === 0;
+      if (document.activeElement !== select) {
+        select.replaceChildren(new Option('All projects', ''), ...groups.map(group =>
+          new Option(group.project + (group.frozen ? ' · Frozen' : ''), group.project)));
+        select.value = project || '';
+      }
+      document.getElementById('archive').hidden = !groups.some(g => g.project === project && g.frozen);
     }
 
     function esc(s) {
@@ -1531,7 +1809,7 @@ const BOARD_HTML: &str = r#"<!doctype html>
     function saveSession() {
       const v = document.getElementById('tok').value.trim();
       if (!v) return;
-      SESSION_PARAM = v;
+      document.getElementById('tok').value = '';
       document.cookie = 'teamloom_board=' + encodeURIComponent(v) + '; Path=/; SameSite=Lax';
       refresh();
     }
@@ -1545,15 +1823,21 @@ const BOARD_HTML: &str = r#"<!doctype html>
     }
     async function refresh() {
       try {
-        const url = SESSION_PARAM ? ('/api/board/state?session=' + encodeURIComponent(SESSION_PARAM)) : '/api/board/state';
+        const url = new URL('/api/board/state', location.origin);
+        if (project !== null) url.searchParams.set('project', project);
         const r = await fetch(url);
         if (!r.ok) {
           document.getElementById('conn-badge').className = 'badge red';
-          document.getElementById('conn-badge').textContent = 'Unpaired (click Pair Browser)';
-          document.getElementById('pair-box').style.display = 'block';
+          document.getElementById('conn-badge').textContent =
+            r.status === 401 ? 'Unpaired (click Pair Browser)' :
+            r.status === 404 ? 'Unknown project' : 'Board unavailable';
+          document.getElementById('pair-box').style.display = r.status === 401 ? 'block' : 'none';
+          document.getElementById('all-projects').hidden = r.status !== 404;
           return;
         }
         SNAP = await r.json();
+        showProjects();
+        document.getElementById('all-projects').hidden = true;
         document.getElementById('conn-badge').className = 'badge green';
         document.getElementById('conn-badge').textContent = 'Live · Epoch ' + SNAP.leader_epoch;
         render();
@@ -1563,6 +1847,37 @@ const BOARD_HTML: &str = r#"<!doctype html>
       }
     }
     function setSprint(sc) { ACTIVE_SPRINT = sc; render(); }
+
+    function renderSchedule(snapshot) {
+      const {pools = [], offers = [], next, trend = []} = snapshot?.schedule || {};
+      const bar = (value, max, label) => max > 0
+        ? `<progress style="accent-color:var(--accent)" aria-label="${esc(label)}" value="${esc(value)}" max="${esc(max)}"></progress>`
+        : '';
+      const table = (heads, rows) => `<table><thead><tr>${heads.map(h => `<th>${esc(h)}</th>`).join('')}</tr></thead><tbody>${rows.join('')}</tbody></table>`;
+      document.getElementById('pool-capacity').innerHTML = pools.length
+        ? table(['Pool','Reserved slots','Time left'], pools.map(p => {
+            const min = Math.ceil(p.remaining_ms / 60000);
+            return `<tr><td>${esc(p.pool_id)}</td>
+              <td>${bar(p.reserved, p.slots, p.pool_id + ' slots')} ${esc(p.reserved)}/${esc(p.slots)}</td>
+              <td>${bar(p.remaining_ms, p.budget_cap_ms, p.pool_id + ' time')} ${min} min</td></tr>`;
+          })) : '<p>No pools in this view.</p>';
+      document.getElementById('next-offer').innerHTML =
+        `<p>Next offer: <strong>${esc(next?.issue_id || 'None')}</strong></p>` +
+        (offers.length ? table(['Issue','Phase','Pool','Eligibility'], offers.map(o =>
+          `<tr><td>${esc(o.issue_id)}</td><td>${esc(o.phase)}</td><td>${esc(o.pool_num)}</td><td>${esc(o.blockers.join(', ') || 'Ready')}</td></tr>`)) : '');
+      const points = document.getElementById('trend-unit').value === 'points';
+      const left = document.getElementById('trend-mode').value === 'left';
+      const rows = trend.slice().reverse().map(s => {
+        const total = points ? s.points : s.total, done = points ? s.done_points : s.done;
+        const value = left ? total - done : done;
+        const label = s.scope + (left ? ' remaining ' : ' completed ') + (points ? 'points' : 'cards');
+        const amount = total == null ? 'Not estimated' : `${bar(value,total,label)} ${esc(value)}/${esc(total)}`;
+        return `<tr><td>${esc(s.scope)}</td><td>${amount}</td><td>${esc(new Date(s.updated_ms).toUTCString())}</td></tr>`;
+      });
+      document.getElementById('evo-trend').innerHTML = rows.length
+        ? table(['Sprint',left ? 'Remaining' : 'Completed','Updated'], rows)
+        : '<p>No sprint snapshots.</p>';
+    }
 
     function render() {
       if (!SNAP) return;
@@ -1601,7 +1916,7 @@ const BOARD_HTML: &str = r#"<!doctype html>
         const list = Object.values(sp.cards || {});
         const d = list.filter(c => c.state === 'done').length;
         const label = sp.sprint_name ? `${sp.scope} · ${sp.sprint_name}` : sp.scope;
-        tabsHtml += `<button class="tab ${ACTIVE_SPRINT === sp.scope ? 'active' : ''}" onclick="setSprint('${esc(sp.scope)}')">${esc(label)} (${d}/${list.length} · v${sp.version})</button>`;
+        tabsHtml += `<button class="tab ${ACTIVE_SPRINT === sp.scope ? 'active' : ''}" data-scope="${esc(sp.scope)}" onclick="setSprint(this.dataset.scope)">${esc(label)} (${d}/${list.length} · v${sp.version})</button>`;
       }
       document.getElementById('sprint-tabs').innerHTML = tabsHtml;
 
@@ -1652,6 +1967,7 @@ const BOARD_HTML: &str = r#"<!doctype html>
         `;
       }).join('');
 
+      renderSchedule(SNAP);
       const symMap = {};
       for (const pair of (SNAP.symphony_issues || [])) {
         if (pair[0] && pair[0].linked_pr) symMap[pair[0].linked_pr] = pair[1];

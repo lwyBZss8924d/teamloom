@@ -5,6 +5,8 @@
 //! stateful command routes through the authenticated `teamloom-server` HTTP layer—either over TCP
 //! (`--url http://host:port`) or via an in-process Axum router (`--db <path>`).
 
+mod reconcile;
+
 use std::fs;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -49,6 +51,17 @@ struct Cli {
     /// Operator Bearer token used to bootstrap `server` or authenticate operator actions.
     #[arg(long, env = "TEAMLOOM_OPERATOR_TOKEN", hide_env_values = true)]
     operator_token: Option<String>,
+    /// Pin writes to the exact epoch returned by status; stale terms fail with HTTP 409.
+    #[arg(
+        long,
+        alias = "leader-epoch",
+        global = true,
+        env = "TEAMLOOM_EXPECTED_EPOCH"
+    )]
+    expected_epoch: Option<u64>,
+    /// Authoritative local bare Git path for the server or --db mode.
+    #[arg(long, global = true, env = "TEAMLOOM_GIT_DIR", hide_env_values = true)]
+    git_dir: Option<PathBuf>,
     /// Emit structured JSON output (default output format of `teamloom`).
     #[arg(long, global = true, default_value_t = false)]
     json: bool,
@@ -66,6 +79,27 @@ enum Commands {
         /// Explicitly authorize binding a non-loopback LAN interface without TLS (rule `O4`).
         #[arg(long, default_value_t = false, env = "TEAMLOOM_ALLOW_INSECURE_LAN")]
         allow_insecure_lan: bool,
+        /// Permit direct loopback and RFC 1918 peers to read the redacted board without pairing.
+        #[arg(long)]
+        allow_unauthenticated_lan_board: bool,
+        /// Separate GET/HEAD viewer. This requires loopback control API and explicit LAN policy.
+        #[arg(long, requires = "allow_unauthenticated_lan_board")]
+        board_bind: Option<SocketAddr>,
+        /// Extra viewer Host header including port (repeatable).
+        #[arg(long, requires = "board_bind")]
+        board_host: Vec<String>,
+        /// Refuse to bootstrap a missing database during a move.
+        #[arg(long)]
+        require_existing: bool,
+        /// Reject unpinned operator mutations; seat requests keep their existing authorization.
+        #[arg(long, env = "TEAMLOOM_REQUIRE_OPERATOR_EPOCH")]
+        require_operator_epoch: bool,
+        /// Opt in to draft-safe Tern delivery and recovery using a trusted JSON route list.
+        #[arg(long)]
+        wake_config: Option<PathBuf>,
+        /// Dedicated credential for repository facts. Disables operator impersonation of that feed.
+        #[arg(long, env = "TEAMLOOM_REPOSITORY_TOKEN", hide_env_values = true)]
+        repository_token: Option<String>,
     },
     /// Inspect complete multi-host swarm, Kanban, Symphony, A2A, laws, and PR circuit telemetry.
     Status,
@@ -132,6 +166,12 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum BoardAction {
+    /// Read the redacted viewer without sending credentials or opening the control database.
+    View {
+        /// Direct viewer origin. This never inherits the control endpoint.
+        #[arg(long, env = "TEAMLOOM_VIEWER_URL")]
+        viewer_url: String,
+    },
     /// Generate a fresh 12-hex pairing code.
     Pair,
     /// Approve a 12-hex pairing code and print the read-only browser session token.
@@ -140,6 +180,13 @@ enum BoardAction {
 
 #[derive(Subcommand)]
 enum SwarmAction {
+    /// Preview a trusted local JSON job graph. No process launches unless --execute is given.
+    Plan {
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        execute: bool,
+    },
     /// List registered seats with normalized quota-cooldown states.
     List,
     /// Register or update a daemon seat.
@@ -188,6 +235,8 @@ enum SwarmAction {
         worktree: String,
         #[arg(long)]
         session_id: Option<String>,
+        #[arg(long)]
+        cloud_env: Option<String>,
         #[arg(long, default_value_t = false)]
         allow_permission_bypass: bool,
     },
@@ -265,7 +314,7 @@ enum WorkspaceAction {
 enum ScrumAction {
     /// List all tracked PR circuits.
     List,
-    /// Register a pull request circuit (`--diff-file` is required so diffs are never invented).
+    /// Register a PR using a server-side bare Git repo or --diff-file.
     Register {
         #[arg(long)]
         pr: u32,
@@ -273,14 +322,32 @@ enum ScrumAction {
         caller_team: Option<String>,
         #[arg(long)]
         owner: String,
+        #[arg(long, requires = "delivery_team")]
+        verifier_team: Option<String>,
+        #[arg(long, requires = "verifier_team")]
+        delivery_team: Option<String>,
         #[arg(long)]
         head_sha: String,
         #[arg(long)]
         base_sha: String,
         #[arg(long)]
-        diff_file: PathBuf,
+        diff_file: Option<PathBuf>,
         #[arg(long)]
         max_objections: Option<u32>,
+    },
+    /// Import a GitHub PR snapshot through gh. Only --publish writes to GitHub.
+    Reconcile {
+        /// GitHub owner/name for the server's pre-populated bare repository.
+        #[arg(long)]
+        repo: String,
+        #[arg(long)]
+        pr: u32,
+        /// Explicitly publish a teamloom/review status on the observed commit.
+        #[arg(long)]
+        publish: bool,
+        /// Supply a tracked permit ID to report a positively observed GitHub queue entry.
+        #[arg(long)]
+        permit_id: Option<String>,
     },
     /// Synchronize observed PR head, base, and diff (operator / repo-sync).
     SyncHead {
@@ -291,7 +358,7 @@ enum ScrumAction {
         #[arg(long)]
         base_sha: String,
         #[arg(long)]
-        diff_file: PathBuf,
+        diff_file: Option<PathBuf>,
     },
     /// Record CI rollup for a PR head commit (operator / repo-sync).
     Ci {
@@ -308,12 +375,21 @@ enum ScrumAction {
         pr: u32,
         #[arg(long, default_value_t = false)]
         delivery: bool,
+        /// Explicitly select the verifier gate (the default).
+        #[arg(long, conflicts_with = "delivery")]
+        verifier: bool,
         #[arg(long)]
         reviewer: String,
         #[arg(long)]
         patch_hash: String,
         #[arg(long)]
         verdict: String,
+        /// SHA-256 of the whole-patch review report. Reuse only for retries.
+        #[arg(long, alias = "report-sha256", conflicts_with = "report_file")]
+        report: Option<String>,
+        /// Hash a local whole-patch report. Only the digest goes on the wire.
+        #[arg(long)]
+        report_file: Option<PathBuf>,
     },
     /// Grant one single-round Judge (`pm-pair`) objection override on a tripped PR circuit.
     JudgeGrant {
@@ -337,10 +413,24 @@ enum ScrumAction {
     },
     /// Request a 4-eye merge permit for a green PR circuit.
     MergePermit {
+        /// Refuse the request if the reviewed head has moved.
+        #[arg(long)]
+        head_sha: Option<String>,
         #[arg(long)]
         pr: u32,
         #[arg(long)]
         requester_team: Option<String>,
+    },
+    /// Report an unmerged attempt. Only not_merged releases the exact permit.
+    MergeResult {
+        #[arg(long)]
+        pr: u32,
+        #[arg(long)]
+        head_sha: String,
+        #[arg(long)]
+        permit_id: String,
+        #[arg(long,value_parser=["queued","not_merged"])]
+        result: String,
     },
     /// Record an observed repository merge commit (operator / repo-sync).
     ObserveMerge {
@@ -379,8 +469,22 @@ enum ScrumAction {
 
 #[derive(Subcommand)]
 enum KanbanAction {
-    /// List all compare-and-set Scrum Kanban sprints.
-    List,
+    /// List all Kanban sprints or just one project's sprints.
+    List {
+        #[arg(long)]
+        project: Option<String>,
+    },
+    /// Bind existing sprints to a project or permanently freeze it (operator).
+    Project {
+        #[arg(long)]
+        project: String,
+        /// Existing scope. Repeat to bind several scopes in a single operation.
+        #[arg(long = "scope", required_unless_present = "freeze")]
+        scopes: Vec<String>,
+        /// Seal this project against further writes, including membership changes.
+        #[arg(long)]
+        freeze: bool,
+    },
     /// Upsert a single Kanban card in a sprint board.
     UpsertCard {
         #[arg(long)]
@@ -426,15 +530,32 @@ enum KanbanAction {
 
 #[derive(Subcommand)]
 enum SymphonyAction {
+    /// Show actual quota usage and reservations by execution pool.
+    Pools,
+    /// Preview the next eligible offer and blockers without reserving any slots.
+    Next,
+    /// Current sprint progress, ordered by most recent update time.
+    EvoTrend,
     /// Upsert a Symphony capacity pool from JSON (operator).
     UpsertPool {
         #[arg(long)]
         file: PathBuf,
     },
-    /// Upsert a Symphony work item from JSON (operator).
+    /// Register a Symphony plan or read its current state by replaying the original JSON (operator).
     UpsertIssue {
         #[arg(long)]
         file: PathBuf,
+    },
+    /// Attach one PR or adjust a weight before the first claim (operator).
+    EditIssue {
+        #[arg(long)]
+        issue_id: String,
+        #[arg(long)]
+        expected_version: u64,
+        #[arg(long)]
+        linked_pr: Option<u32>,
+        #[arg(long)]
+        weight_points: Option<u32>,
     },
     /// Claim a Symphony work item under capacity & lease guards.
     Claim {
@@ -488,8 +609,8 @@ enum DurableAction {
 }
 
 enum TransportBackend {
-    Remote(String),
-    InProcess(Router),
+    Remote(String, Option<u64>),
+    InProcess(Router, Option<u64>),
 }
 
 impl TransportBackend {
@@ -501,11 +622,11 @@ impl TransportBackend {
         body: Option<&Value>,
     ) -> Result<Value, TeamLoomError> {
         match self {
-            Self::Remote(base_url) => {
-                http_call(base_url, method, path_and_query, bearer, body).await
+            Self::Remote(base_url, epoch) => {
+                http_call(base_url, method, path_and_query, bearer, body, *epoch).await
             }
-            Self::InProcess(app) => {
-                in_process_call(app, method, path_and_query, bearer, body).await
+            Self::InProcess(app, epoch) => {
+                in_process_call(app, method, path_and_query, bearer, body, *epoch).await
             }
         }
     }
@@ -529,10 +650,25 @@ async fn run() -> Result<(), TeamLoomError> {
     let _ = cli.json;
     let bearer = cli.token.clone().or_else(|| cli.operator_token.clone());
 
+    let open_store = || -> Result<TeamLoomStore, TeamLoomError> {
+        let store = TeamLoomStore::open(&cli.db, &cli.shared_dir, cli.operator_token.as_deref())?;
+        match cli.git_dir.as_deref() {
+            Some(dir) => store.with_git_dir(dir),
+            None => Ok(store),
+        }
+    };
+
     match cli.command {
         Commands::Server {
             bind,
             allow_insecure_lan,
+            allow_unauthenticated_lan_board,
+            board_bind,
+            board_host,
+            require_existing,
+            require_operator_epoch,
+            wake_config,
+            repository_token,
         } => {
             if cli.url.is_some() {
                 return Err(TeamLoomError::InvalidInput(
@@ -544,17 +680,78 @@ async fn run() -> Result<(), TeamLoomError> {
                     "refusing to bind non-loopback address '{bind}' without encrypted transport or --allow-insecure-lan (rule O4)"
                 )));
             }
-            let store = Arc::new(TeamLoomStore::open(
-                &cli.db,
-                &cli.shared_dir,
-                cli.operator_token.as_deref(),
-            )?);
-            return teamloom_server::serve(bind, store).await;
+            if require_existing && !cli.db.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
+                return Err(TeamLoomError::InvalidInput(
+                    "existing ledger required".into(),
+                ));
+            }
+            let mut store = open_store()?.require_operator_epoch(require_operator_epoch);
+            if let Some(token) = repository_token {
+                store = store.with_repository_token(&token)?;
+            }
+            let store = Arc::new(store);
+            let _relay = wake_config
+                .map(|path| teamloom_server::start_wake_relay(Arc::clone(&store), &fs::read(path)?))
+                .transpose()?;
+            if let Some(viewer) = board_bind {
+                return teamloom_server::serve_split(bind, viewer, board_host, store).await;
+            }
+            return teamloom_server::serve_with_board_policy(
+                bind,
+                store,
+                allow_unauthenticated_lan_board,
+            )
+            .await;
+        }
+        Commands::Board {
+            action: BoardAction::View { viewer_url },
+        } => {
+            if !viewer_url.strip_prefix("http://").is_some_and(|origin| {
+                !origin.is_empty()
+                    && origin
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b))
+            }) {
+                return Err(TeamLoomError::InvalidInput(
+                    "expected an http viewer origin".into(),
+                ));
+            }
+            return print_json(
+                &http_call(&viewer_url, "GET", "/api/board/state", None, None, None).await?,
+            );
         }
         Commands::WorkflowCheck { path } => {
             let raw = fs::read_to_string(&path)?;
             let policy = WorkflowPolicy::parse(&raw)?;
             return print_json(&policy);
+        }
+        Commands::Swarm {
+            action: SwarmAction::Plan { file, execute },
+        } => {
+            let plan: teamloom_core::swarm::SwarmPlan = serde_json::from_slice(&fs::read(file)?)
+                .map_err(|e| {
+                    TeamLoomError::InvalidInput(format!(
+                        "invalid swarm plan at {}:{}",
+                        e.line(),
+                        e.column()
+                    ))
+                })?;
+            if execute {
+                let outcomes = plan.execute()?;
+                let ok = outcomes.values().all(|o| {
+                    matches!(
+                        o,
+                        teamloom_core::swarm::Outcome::ProcessOk
+                            | teamloom_core::swarm::Outcome::Submitted
+                    )
+                });
+                print_json(&json!({"ok":ok,"outcomes":outcomes}))?;
+                if !ok {
+                    std::process::exit(1)
+                }
+                return Ok(());
+            }
+            return print_json(&json!({"execute":false,"launches":plan.preview()?}));
         }
         Commands::Swarm {
             action:
@@ -564,6 +761,7 @@ async fn run() -> Result<(), TeamLoomError> {
                     client,
                     worktree,
                     session_id,
+                    cloud_env,
                     allow_permission_bypass,
                 },
         } => {
@@ -575,14 +773,19 @@ async fn run() -> Result<(), TeamLoomError> {
                 client: ClientKind::parse(&client)?,
                 worktree_dir: worktree,
                 session_id,
-                cloud_env: None,
+                cloud_env,
             };
             let cmd = build_cli_launch_command_with_policy(&spec, allow_permission_bypass)?;
             return print_json(&json!({ "launch_command": cmd }));
         }
         other_cmd => {
             let backend = if let Some(base_url) = cli.url {
-                TransportBackend::Remote(base_url)
+                if cli.git_dir.is_some() {
+                    return Err(TeamLoomError::InvalidInput(
+                        "configure --git-dir on the server, not the remote client".into(),
+                    ));
+                }
+                TransportBackend::Remote(base_url, cli.expected_epoch)
             } else {
                 if !cli.db.exists() && cli.operator_token.is_none() {
                     return Err(TeamLoomError::InvalidInput(format!(
@@ -590,12 +793,11 @@ async fn run() -> Result<(), TeamLoomError> {
                         cli.db.display()
                     )));
                 }
-                let store = Arc::new(TeamLoomStore::open(
-                    &cli.db,
-                    &cli.shared_dir,
-                    cli.operator_token.as_deref(),
-                )?);
-                TransportBackend::InProcess(teamloom_server::build_router(store))
+                let store = Arc::new(open_store()?);
+                TransportBackend::InProcess(
+                    teamloom_server::build_router(store),
+                    cli.expected_epoch,
+                )
             };
             let resp = dispatch_via_service(&backend, bearer.as_deref(), other_cmd).await?;
             print_json(&resp)?;
@@ -618,6 +820,7 @@ async fn dispatch_via_service(
             backend.call("GET", &path, token, None).await
         }
         Commands::Board { action } => match action {
+            BoardAction::View { .. } => unreachable!(),
             BoardAction::Pair => {
                 backend
                     .call("POST", "/api/board/pair", None, Some(&json!({})))
@@ -635,7 +838,7 @@ async fn dispatch_via_service(
             }
         },
         Commands::Swarm { action } => match action {
-            SwarmAction::LaunchCmd { .. } => unreachable!(),
+            SwarmAction::LaunchCmd { .. } | SwarmAction::Plan { .. } => unreachable!(),
             SwarmAction::List => backend.call("GET", "/api/swarm/seats", token, None).await,
             SwarmAction::Upsert {
                 team,
@@ -794,16 +997,23 @@ async fn dispatch_via_service(
                 pr,
                 caller_team,
                 owner,
+                verifier_team,
+                delivery_team,
                 head_sha,
                 base_sha,
                 diff_file,
                 max_objections,
             } => {
-                let diff_text = fs::read_to_string(diff_file)?;
+                let diff_text = diff_file
+                    .map(fs::read_to_string)
+                    .transpose()?
+                    .unwrap_or_default();
                 let mut payload = json!({
                     "pr_number": pr,
                     "caller_team": caller_team,
                     "owner_team": owner,
+                    "verifier_team": verifier_team,
+                    "delivery_team": delivery_team,
                     "head_sha": head_sha,
                     "base_sha": base_sha,
                     "diff_text": diff_text,
@@ -815,13 +1025,22 @@ async fn dispatch_via_service(
                     .call("POST", "/api/scrum/circuits", token, Some(&payload))
                     .await
             }
+            ScrumAction::Reconcile {
+                repo,
+                pr,
+                publish,
+                permit_id,
+            } => reconcile::run(backend, token, &repo, pr, publish, permit_id.as_deref()).await,
             ScrumAction::SyncHead {
                 pr,
                 head_sha,
                 base_sha,
                 diff_file,
             } => {
-                let diff_text = fs::read_to_string(diff_file)?;
+                let diff_text = diff_file
+                    .map(fs::read_to_string)
+                    .transpose()?
+                    .unwrap_or_default();
                 backend
                     .call(
                         "POST",
@@ -857,10 +1076,23 @@ async fn dispatch_via_service(
             ScrumAction::Review {
                 pr,
                 delivery,
+                verifier: _,
                 reviewer,
                 patch_hash,
                 verdict,
+                report,
+                report_file,
             } => {
+                let digest = match report_file {
+                    Some(path) => {
+                        let bytes = fs::read(path)?;
+                        if bytes.iter().all(u8::is_ascii_whitespace) {
+                            return Err(TeamLoomError::InvalidInput("empty review report".into()));
+                        }
+                        Some(teamloom_core::guard::sha256_hex(&bytes))
+                    }
+                    None => report,
+                };
                 backend
                     .call(
                         "POST",
@@ -872,6 +1104,7 @@ async fn dispatch_via_service(
                             "reviewer_team": reviewer,
                             "target_patch_hash": patch_hash,
                             "verdict": verdict,
+                            "report": digest,
                         })),
                     )
                     .await
@@ -914,13 +1147,16 @@ async fn dispatch_via_service(
                     )
                     .await
             }
-            ScrumAction::MergePermit { pr, requester_team } => {
+            ScrumAction::MergeResult{pr,head_sha,permit_id,result}=>backend.call("POST","/api/scrum/merge-result",token,
+                Some(&json!({"pr_number":pr,"head_sha":head_sha,"permit_id":permit_id,"result":result}))).await,
+            ScrumAction::MergePermit { pr, head_sha, requester_team } => {
                 backend
                     .call(
                         "POST",
                         "/api/scrum/merge-permit",
                         token,
                         Some(&json!({
+                            "head_sha": head_sha,
                             "pr_number": pr,
                             "requester_team": requester_team,
                         })),
@@ -982,9 +1218,27 @@ async fn dispatch_via_service(
             }
         },
         Commands::Kanban { action } => match action {
-            KanbanAction::List => {
+            KanbanAction::List { project } => {
+                let mut path = String::from("/api/kanban/sprints");
+                if let Some(project) = project {
+                    teamloom_core::guard::validate_identifier("project", &project)?;
+                    path.push_str("?project=");
+                    path.push_str(&project);
+                }
+                backend.call("GET", &path, token, None).await
+            }
+            KanbanAction::Project {
+                project,
+                scopes,
+                freeze,
+            } => {
                 backend
-                    .call("GET", "/api/kanban/sprints", token, None)
+                    .call(
+                        "POST",
+                        "/api/kanban/project",
+                        token,
+                        Some(&json!({ "project": project, "scopes": scopes, "freeze": freeze })),
+                    )
                     .await
             }
             KanbanAction::UpsertCard {
@@ -1054,6 +1308,17 @@ async fn dispatch_via_service(
             }
         },
         Commands::Symphony { action } => match action {
+            SymphonyAction::Pools => {
+                backend
+                    .call("GET", "/api/symphony/pools", token, None)
+                    .await
+            }
+            SymphonyAction::Next => backend.call("GET", "/api/symphony/next", token, None).await,
+            SymphonyAction::EvoTrend => {
+                backend
+                    .call("GET", "/api/symphony/evo-trend", token, None)
+                    .await
+            }
             SymphonyAction::UpsertPool { file } => {
                 let v: Value = serde_json::from_str(&fs::read_to_string(&file)?)
                     .map_err(|e| TeamLoomError::InvalidInput(e.to_string()))?;
@@ -1066,6 +1331,26 @@ async fn dispatch_via_service(
                     .map_err(|e| TeamLoomError::InvalidInput(e.to_string()))?;
                 backend
                     .call("POST", "/api/symphony/issues", token, Some(&v))
+                    .await
+            }
+            SymphonyAction::EditIssue {
+                issue_id,
+                expected_version,
+                linked_pr,
+                weight_points,
+            } => {
+                backend
+                    .call(
+                        "POST",
+                        "/api/symphony/edit-issue",
+                        token,
+                        Some(&json!({
+                            "issue_id": issue_id,
+                            "expected_version": expected_version,
+                            "linked_pr": linked_pr,
+                            "weight_points": weight_points,
+                        })),
+                    )
                     .await
             }
             SymphonyAction::Claim {
@@ -1179,6 +1464,7 @@ async fn in_process_call(
     path_and_query: &str,
     bearer: Option<&str>,
     body: Option<&Value>,
+    expected_epoch: Option<u64>,
 ) -> Result<Value, TeamLoomError> {
     let m: Method = method
         .parse()
@@ -1188,6 +1474,9 @@ async fn in_process_call(
     let mut builder = Request::builder().method(m).uri(path_and_query);
     if let Some(tok) = bearer {
         builder = builder.header(header::AUTHORIZATION, format!("Bearer {}", tok.trim()));
+    }
+    if let Some(epoch) = expected_epoch {
+        builder = builder.header(teamloom_server::EXPECTED_EPOCH, epoch);
     }
     let req = if let Some(v) = body {
         let vec = serde_json::to_vec(v).map_err(|e| TeamLoomError::InvalidInput(e.to_string()))?;
@@ -1217,6 +1506,7 @@ async fn in_process_call(
             401 => TeamLoomError::Unauthorized(msg),
             403 => TeamLoomError::Forbidden(msg),
             404 => TeamLoomError::NotFound(msg),
+            409 => TeamLoomError::Conflict(msg),
             _ => TeamLoomError::InvalidInput(format!("HTTP {status_code}: {msg}")),
         });
     }
@@ -1229,6 +1519,7 @@ async fn http_call(
     path_and_query: &str,
     bearer: Option<&str>,
     body: Option<&Value>,
+    expected_epoch: Option<u64>,
 ) -> Result<Value, TeamLoomError> {
     let stripped = base_url
         .trim()
@@ -1256,6 +1547,9 @@ async fn http_call(
     );
     if let Some(tok) = bearer {
         req.push_str(&format!("Authorization: Bearer {}\r\n", tok.trim()));
+    }
+    if let Some(epoch) = expected_epoch {
+        req.push_str(&format!("{}: {epoch}\r\n", teamloom_server::EXPECTED_EPOCH));
     }
     if body.is_some() {
         req.push_str(&format!(
@@ -1325,6 +1619,7 @@ async fn http_call(
             401 => TeamLoomError::Unauthorized(msg),
             403 => TeamLoomError::Forbidden(msg),
             404 => TeamLoomError::NotFound(msg),
+            409 => TeamLoomError::Conflict(msg),
             _ => TeamLoomError::InvalidInput(format!("HTTP {status_code}: {msg}")),
         });
     }

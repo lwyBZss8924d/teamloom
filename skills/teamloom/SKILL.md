@@ -18,6 +18,7 @@ teamloom swarm upsert --team pm-header-01 --role pm-header --host workstation --
 teamloom swarm upsert --team pm-pair-01 --role pm-pair --host worker-01 --client claude
 
 # 3. Send English-only Duplex A2A envelopes (--body-file avoids shell expansion)
+# --wake queues a notice. Terminal delivery requires an operator-pinned server --wake-config.
 teamloom a2a send --from pm-header-01 --to builder-api --kind dispatch \
   --idempotency-key sprint1:api --subject "Deliver API workflow package" --body-file brief.en.md --wake
 

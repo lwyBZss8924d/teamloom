@@ -25,6 +25,97 @@ pub enum KanbanCasError {
     VersionConflict,
     EmptyInitialSprint,
     SequenceOverflow,
+    ProjectFrozen,
+    ScopeAlreadyBound,
+}
+
+/// A canonical TCP peer. The IPv4 prefix alone determines LAN membership.
+#[derive(Structural, Copy, Clone, PartialEq, Eq, Debug)]
+pub enum BoardPeer {
+    V4(u8, u8),
+    V6(u128),
+    Unknown,
+}
+
+/// Permit paired reads everywhere. Unpaired reads require explicit opt-in and
+/// a direct loopback or RFC 1918 peer. This confers no API write permission.
+pub fn allow_board_read(paired: bool, opt_in: bool, peer: BoardPeer) -> (allowed: bool)
+    ensures
+        allowed <==> paired || (opt_in && match peer {
+            BoardPeer::V4(a, b) => a == 127 || a == 10
+                || (a == 172 && 16 <= b < 32)
+                || (a == 192 && b == 168),
+            BoardPeer::V6(ip) => ip == 1,
+            BoardPeer::Unknown => false,
+        }),
+{
+    if paired {
+        return true;
+    }
+    if !opt_in {
+        return false;
+    }
+    match peer {
+        BoardPeer::V4(a, b) => a == 10 || a == 127 || (a == 192 && b == 168)
+            || (a == 172 && (16..=31).contains(&b)),
+        BoardPeer::V6(ip) => ip == 1,
+        BoardPeer::Unknown => false,
+    }
+}
+
+/// The dedicated viewer cannot borrow a paired user's session or accept a write.
+pub fn viewer_allowed(read: bool, named: bool, peer: BoardPeer) -> (ok: bool)
+    ensures
+        ok <==> (read && named && match peer {
+            BoardPeer::V4(a,b) => a == 127 || a == 10 || (a == 172 && 16 <= b < 32)
+                || (a == 192 && b == 168),
+            BoardPeer::V6(ip) => ip == 1,
+            BoardPeer::Unknown => false,
+        }),
+{
+    read && named && allow_board_read(false,true,peer)
+}
+
+/// Reachability for direct reads and denied mismatches.
+pub fn witness_viewer() -> (ok: bool)
+    ensures ok,
+{
+    viewer_allowed(true,true,BoardPeer::V6(1))
+        && !viewer_allowed(false,true,BoardPeer::V6(1))
+        && !viewer_allowed(true,false,BoardPeer::V6(1))
+}
+
+/// A frozen project rejects both content edits and new scope bindings.
+/// Scope ownership is stable even when the proposed destination is writable.
+pub fn check_project_write(
+    project_frozen: bool,
+    bound_elsewhere: bool,
+) -> (result: Result<(), KanbanCasError>)
+    ensures
+        result is Ok <==> !project_frozen && !bound_elsewhere,
+        project_frozen ==> result == Err(KanbanCasError::ProjectFrozen),
+        !project_frozen && bound_elsewhere ==> result == Err(KanbanCasError::ScopeAlreadyBound),
+{
+    if project_frozen {
+        Err(KanbanCasError::ProjectFrozen)
+    } else if bound_elsewhere {
+        Err(KanbanCasError::ScopeAlreadyBound)
+    } else {
+        Ok(())
+    }
+}
+
+/// Reachability of paired and opted-in reads, a writable scope and both archive refusals.
+pub fn witness_board_boundaries() -> (ok: bool)
+    ensures ok,
+{
+    allow_board_read(true, false, BoardPeer::Unknown)
+        && allow_board_read(false, true, BoardPeer::V4(172, 31))
+        && !allow_board_read(false, true, BoardPeer::V4(172, 32))
+        && !allow_board_read(false, false, BoardPeer::V6(1))
+        && check_project_write(false, false).is_ok()
+        && check_project_write(true, false).is_err()
+        && check_project_write(false, true).is_err()
 }
 
 /// Sanitized optional field flags on a Kanban card after state transition.

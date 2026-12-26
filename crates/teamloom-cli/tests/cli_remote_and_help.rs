@@ -20,6 +20,8 @@ fn bin_path() -> &'static str {
 fn run_cli(url: &str, token: Option<&str>, args: &[&str]) -> (bool, Value, String) {
     let mut cmd = Command::new(bin_path());
     cmd.env("TEAMLOOM_URL", url);
+    cmd.env_remove("TEAMLOOM_EXPECTED_EPOCH");
+    cmd.env_remove("TEAMLOOM_GIT_DIR");
     cmd.env_remove("TEAMLOOM_OPERATOR_TOKEN");
     if let Some(t) = token {
         cmd.env("TEAMLOOM_TOKEN", t);
@@ -103,6 +105,31 @@ async fn cli_remote_http_mode_roundtrip_and_privileges() {
         assert!(ok, "{raw}");
     }
 
+    let (ok, response, _) = run_cli(
+        &url,
+        Some("tok-op"),
+        &[
+            "swarm",
+            "upsert",
+            "--team",
+            "future",
+            "--role",
+            "builder",
+            "--host",
+            "node-a",
+            "--client",
+            "agent",
+            "--expected-epoch",
+            "2",
+        ],
+    );
+    assert!(!ok);
+    assert_eq!(response["http_status"], 409);
+    assert!(response["error"]
+        .as_str()
+        .expect("error")
+        .contains("StaleLeaderEpoch"));
+
     // 2. Non-PM builder cannot mutate Kanban (`403`), whereas `pm-header` succeeds.
     let (ok_bldr_kb, _, _) = run_cli(
         &url,
@@ -146,6 +173,46 @@ async fn cli_remote_http_mode_roundtrip_and_privileges() {
     );
     assert!(ok_hdr_kb, "{raw}");
     assert_eq!(kb_res["summary"]["version"], 1);
+
+    let (ok, project, err) = run_cli(
+        &url,
+        Some("tok-op"),
+        &[
+            "kanban",
+            "project",
+            "--project",
+            "archive",
+            "--scope",
+            "SP-1",
+            "--freeze",
+        ],
+    );
+    assert!(ok, "{err}");
+    assert_eq!(project["frozen"], true);
+    let (ok, view, err) = run_cli(
+        &url,
+        Some("tok-hdr"),
+        &["kanban", "list", "--project", "archive"],
+    );
+    assert!(ok, "{err}");
+    assert_eq!(view["sprints"][0]["scope"], "SP-1");
+    let (ok, _, err) = run_cli(
+        &url,
+        Some("tok-op"),
+        &[
+            "kanban",
+            "upsert-card",
+            "--scope",
+            "SP-1",
+            "--card-id",
+            "C-1",
+            "--state",
+            "done",
+            "--actor",
+            "hdr",
+        ],
+    );
+    assert!(!ok && err.contains("ProjectFrozen"), "{err}");
 
     // 3. Shared workspace artifact put/get + A2A dispatch + Result reply settlement over CLI.
     let art_file = dir.join("spec.json");
@@ -302,6 +369,24 @@ async fn cli_remote_http_mode_roundtrip_and_privileges() {
     );
     assert!(ok_reg, "{raw}");
     let ph = pr_json["patch_hash"].as_str().expect("patch_hash");
+    let (ok, synced, raw) = run_cli(
+        &url,
+        Some("tok-op"),
+        &[
+            "scrum",
+            "sync-head",
+            "--pr",
+            "9",
+            "--head-sha",
+            head,
+            "--base-sha",
+            base,
+            "--diff-file",
+            diff_file.to_str().expect("path"),
+        ],
+    );
+    assert!(ok, "{raw}");
+    assert_eq!(synced["patch_hash"], ph);
 
     assert!(
         run_cli(
@@ -310,6 +395,8 @@ async fn cli_remote_http_mode_roundtrip_and_privileges() {
             &[
                 "scrum",
                 "ci",
+                "--expected-epoch",
+                "1",
                 "--pr",
                 "9",
                 "--head-sha",
@@ -329,6 +416,7 @@ async fn cli_remote_http_mode_roundtrip_and_privileges() {
                 "review",
                 "--pr",
                 "9",
+                "--verifier",
                 "--reviewer",
                 "ver",
                 "--patch-hash",
@@ -400,4 +488,281 @@ async fn cli_remote_http_mode_roundtrip_and_privileges() {
 
     srv.abort();
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn review_gate_selectors_conflict() {
+    let out = Command::new(bin_path())
+        .args([
+            "scrum",
+            "review",
+            "--delivery",
+            "--verifier",
+            "--reviewer",
+            "v",
+            "--pr",
+            "1",
+            "--patch-hash",
+            "a",
+            "--verdict",
+            "pass",
+        ])
+        .output()
+        .expect("conflicting selectors");
+    assert_eq!(out.status.code(), Some(2));
+    let message = String::from_utf8_lossy(&out.stderr);
+    assert!(message.contains("--verifier") && message.contains("--delivery"));
+}
+
+#[test]
+fn bare_repository_pins_verbatim_patch_across_rebased_heads() {
+    let dir = std::env::temp_dir().join(format!("teamloom-repo-{}", Uuid::new_v4()));
+    let repo = dir.join("source");
+    let bare = dir.join("bare.git");
+    fs::create_dir_all(&repo).expect("test repository");
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").expect("PATH"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(&repo)
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=test@example.invalid",
+            ])
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(out.status.success(), "git {args:?}: {:?}", out.stderr);
+        String::from_utf8(out.stdout)
+            .expect("git output")
+            .trim_end()
+            .to_owned()
+    };
+    git(&["init", "-q", "--object-format=sha1"]);
+    let commit = |file: &str, content: &str| {
+        fs::write(repo.join(file), content).expect("write fixture");
+        git(&["add", file]);
+        git(&["commit", "-qm", "fixture"]);
+        git(&["rev-parse", "HEAD"])
+    };
+    let base = commit("logic", "start\n");
+    let first = commit("logic", "    work()\n");
+    let expected = git(&["diff", &base, &first]) + "\n";
+    let old_patch = dir.join("old.diff");
+    fs::write(&old_patch, &expected).expect("caller evidence");
+    git(&["checkout", "-q", "-b", "alternate", &base]);
+    let new_base = commit("unrelated", "base only\n");
+    let rebased = commit("logic", "    work()\n");
+    let changed = commit("logic", "work()\n");
+    let tree = git(&["rev-parse", "HEAD^{tree}"]);
+    git(&["clone", "--bare", "-q", ".", "../bare.git"]);
+    let path = std::env::join_paths(std::iter::once(dir.clone()).chain(std::env::split_paths(
+        &std::env::var_os("PATH").expect("PATH"),
+    )))
+    .expect("fixture search path");
+    let invoke = |args: &[&str]| {
+        let out = Command::new(bin_path())
+            .env_clear()
+            .env("PATH", &path)
+            .env(
+                "TEAMLOOM_TOKEN",
+                if args.starts_with(&["scrum", "review"]) {
+                    "check-seat"
+                } else {
+                    "fixture"
+                },
+            )
+            .env("TEAMLOOM_OPERATOR_TOKEN", "fixture")
+            .env("TEAMLOOM_EXPECTED_EPOCH", "1")
+            .current_dir(&dir)
+            .arg("--git-dir")
+            .arg(&bare)
+            .args(args)
+            .output()
+            .expect("run CLI");
+        let parsed: Value = serde_json::from_slice(if out.status.success() {
+            &out.stdout
+        } else {
+            &out.stderr
+        })
+        .expect("JSON response");
+        parsed
+    };
+    for (team, role) in [
+        ("header", "pm-header"),
+        ("builder", "builder"),
+        ("check", "pr-verifier"),
+    ] {
+        let created = invoke(&[
+            "swarm",
+            "upsert",
+            "--team",
+            team,
+            "--role",
+            role,
+            "--host",
+            "workstation",
+            "--client",
+            "agent",
+            "--seat-token",
+            &format!("{team}-seat"),
+        ]);
+        assert_eq!(created["team_name"], team, "{created}");
+    }
+    let register = invoke(&[
+        "scrum",
+        "register",
+        "--pr",
+        "2",
+        "--owner",
+        "builder",
+        "--head-sha",
+        &first,
+        "--base-sha",
+        &base,
+    ]);
+    let patch = teamloom_core::guard::compute_verbatim_patch_id(expected.as_bytes())
+        .expect("expected patch")
+        .0;
+    assert_eq!(register["patch_hash"], patch, "{register}");
+    let observed = invoke(&[
+        "scrum",
+        "sync-head",
+        "--pr",
+        "2",
+        "--head-sha",
+        &first,
+        "--base-sha",
+        &base,
+    ]);
+    assert_eq!(observed["patch_hash"], patch, "{observed}");
+    let pass = invoke(&[
+        "scrum",
+        "review",
+        "--pr",
+        "2",
+        "--reviewer",
+        "check",
+        "--verifier",
+        "--patch-hash",
+        &patch,
+        "--verdict",
+        "pass",
+    ]);
+    assert_eq!(pass["verifier_verdict"], "pass", "{pass}");
+    let sync = |head: &str, extra: &[&str]| {
+        let mut cmd = vec![
+            "scrum",
+            "sync-head",
+            "--pr",
+            "2",
+            "--head-sha",
+            head,
+            "--base-sha",
+            &new_base,
+        ];
+        cmd.extend_from_slice(extra);
+        invoke(&cmd)
+    };
+    let matching = sync(&rebased, &["--diff-file", "old.diff"]);
+    assert_eq!(matching["verifier_verdict"], "pass", "{matching}");
+    assert_eq!(matching["patch_hash"], patch);
+    let forged = sync(&changed, &["--diff-file", "old.diff"]);
+    assert_eq!(forged["http_status"], 409, "{forged}");
+    for bad in [&tree, &new_base, &"0".repeat(40)] {
+        let rejected = sync(bad, &["--diff-file", "old.diff"]);
+        assert_eq!(rejected["http_status"], 400, "{rejected}");
+    }
+    let stale = sync(&changed, &["--expected-epoch", "2"]);
+    assert_eq!(stale["http_status"], 409, "{stale}");
+    let before = invoke(&["scrum", "list"]);
+    assert_eq!(before["circuits"][0]["head_sha"], rebased, "{before}");
+    let updated = sync(&changed, &[]);
+    assert_eq!(updated["verifier_verdict"], "pending", "{updated}");
+    assert_ne!(updated["patch_hash"], patch);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let shim = dir.join("gh");
+        let writes = dir.join("writes");
+        let pull = serde_json::json!({
+            "number":2,"state":"OPEN","headRefOid":changed,"baseRefOid":new_base,
+            "commits":{"nodes":[{"commit":{"oid":changed,"statusCheckRollup":{"contexts":{
+                "pageInfo":{"hasNextPage":false},"nodes":[{"__typename":"StatusContext","context":"ci","state":"SUCCESS"}]
+            }}}}]}
+        });
+        let snapshot = serde_json::json!({"data":{"repository":{"nameWithOwner":"org/test","pullRequest":pull}}});
+        fs::write(dir.join("pr.json"), snapshot.to_string()).expect("snapshot");
+        fs::write(
+            &shim,
+            r#"#!/bin/sh
+test -z "$TEAMLOOM_TOKEN$TEAMLOOM_OPERATOR_TOKEN" || exit 1
+case "$1 $2 $3" in
+    "api graphql -f") cat pr.json ;;
+    "api --method POST") echo "$@" >> writes
+        echo '{"context":"teamloom/review","state":"failure"}' ;;
+    *) exit 1 ;;
+esac
+"#,
+        )
+        .expect("fake gh");
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o700)).expect("mode");
+        let args = ["scrum", "reconcile", "--pr", "2", "--repo", "org/test"];
+        let observed = invoke(&args);
+        assert_eq!(observed["published"], false, "{observed}");
+        assert_eq!(observed["circuit"]["ci_state"], "success");
+        assert_eq!(observed["circuit"]["repository_check"], "pending");
+        assert!(!writes.exists());
+        let held = invoke(&[
+            "scrum",
+            "review",
+            "--pr",
+            "2",
+            "--reviewer",
+            "check",
+            "--patch-hash",
+            updated["patch_hash"].as_str().expect("patch"),
+            "--verdict",
+            "hold",
+        ]);
+        assert_eq!(held["verifier_verdict"], "hold", "{held}");
+        let published = invoke(&[args.as_slice(), &["--publish"]].concat());
+        assert_eq!(published["published"], true, "{published}");
+        assert_eq!(published["circuit"]["repository_check"], "failure");
+        assert_eq!(fs::read_to_string(writes).expect("single POST"),
+            format!("api --method POST repos/org/test/statuses/{changed} -f context=teamloom/review -f state=failure\n"));
+    }
+    fs::remove_dir_all(&dir).expect("remove test fixture");
+}
+
+#[test]
+fn viewer_uses_only_the_named_origin_without_credentials() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("viewer");
+    let origin = format!("http://{}", listener.local_addr().expect("local"));
+    let server = std::thread::spawn(move || {
+        let mut stream = listener.accept().expect("request").0;
+        let mut head = Vec::new();
+        let mut byte = [0];
+        while !head.ends_with(b"\r\n\r\n") {
+            stream.read_exact(&mut byte).expect("read header");
+            head.push(byte[0]);
+        }
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+            .expect("response");
+        String::from_utf8(head).expect("headers")
+    });
+    let (ok, _, _) = run_cli(
+        "http://127.0.0.1:1",
+        Some("seat-canary"),
+        &["board", "view", "--viewer-url", &origin],
+    );
+    assert!(ok);
+    let headers = server.join().expect("reply").to_ascii_lowercase();
+    assert!(headers.starts_with("get /api/board/state "));
+    assert!(!headers.contains("authorization") && !headers.contains("seat-canary"));
 }

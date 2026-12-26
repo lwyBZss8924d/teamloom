@@ -2,11 +2,13 @@
 
 pub mod error;
 pub mod guard;
+mod repository;
 pub mod resources;
 pub mod retro;
 pub mod runtime;
 pub mod sdk;
 pub mod store;
+pub mod swarm;
 
 pub use error::TeamLoomError;
 pub use runtime::{
@@ -14,4 +16,5 @@ pub use runtime::{
     DaemonLaunchSpec, HostTransport, MultiplexerKind, RuntimeController,
 };
 pub use sdk::{durable_step, dynamic_teamwork, pm_scrum, DynamicTeamworkPlan, ScrumCycleReport};
+pub use store::schedule;
 pub use store::TeamLoomStore;

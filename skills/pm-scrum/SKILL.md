@@ -16,4 +16,6 @@ Prevent multi-agent PR review ping-pong loops, serialization stalls on strict-br
    - `judge-accept-residuals`: waives a `verifier` `Hold` for that exact `patch_hash` (never waiving CI or delivery review).
    - `abandon`: cleanly closes an unmerged PR circuit so no work item is ever trapped in a dead end.
 3. **Repository-Truth Merge & Immediate Kanban Flush (`LAW-02`, `LAW-03`, `LAW-04`)**:
-   - Always check `merge-permit` (re-verifying four-eye independence against the live `pm-header`), record `observe-merge` (`conforming` vs `out_of_band`), and flush `teamloom kanban upsert-card`.
+   - After a trusted head sync and two independent reviews, request `merge-permit` once (re-verifying four-eye independence against the live `pm-header`), record `observe-merge` (`conforming` vs `out_of_band`), and flush `teamloom kanban upsert-card`.
+
+Store the returned permit ID with the exact head. If the response is lost, reconcile the repository before retrying. A queued merge retains the permit. Use the original review digest for retries and a fresh signed report for corrections.

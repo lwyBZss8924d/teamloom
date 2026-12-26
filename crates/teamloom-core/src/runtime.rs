@@ -1,7 +1,9 @@
 //! Multi-host heterogeneous AI Engineer CLI daemon composer (`claude`, `agy`, `codex`, `codex-test`,
-//! `codex-cloud`) across local and SSH hosts using `Tern` or `tmux` multiplexers.
+//! `codex-cloud`, `codex-test-cloud`) across local and SSH hosts using `Tern` or `tmux` multiplexers.
 
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
+
+use teamloom_formal::wake::safe_prompt;
 
 use serde::{Deserialize, Serialize};
 
@@ -20,8 +22,10 @@ pub enum ClientKind {
     Codex,
     /// OpenAI Codex CLI secondary profile (`codex-test`).
     CodexTest,
-    /// OpenAI Codex Cloud remote execution (`codex cloud exec`).
+    /// OpenAI Codex Cloud remote execution (`codex --cloud exec`).
     CodexCloud,
+    /// OpenAI Codex Cloud through the secondary profile.
+    CodexTestCloud,
 }
 
 impl ClientKind {
@@ -33,6 +37,20 @@ impl ClientKind {
             Self::Codex => "codex",
             Self::CodexTest => "codex-test",
             Self::CodexCloud => "codex-cloud",
+            Self::CodexTestCloud => "codex-test-cloud",
+        }
+    }
+
+    /// Enforce profile-specific cloud routing without falling back to another client.
+    pub fn is_cloud(self) -> bool {
+        matches!(self, Self::CodexCloud | Self::CodexTestCloud)
+    }
+
+    pub(crate) fn executable(self) -> &'static str {
+        match self {
+            Self::CodexCloud => Self::Codex.as_str(),
+            Self::CodexTestCloud => Self::CodexTest.as_str(),
+            local => local.as_str(),
         }
     }
 
@@ -44,6 +62,7 @@ impl ClientKind {
             "codex" => Ok(Self::Codex),
             "codex-test" => Ok(Self::CodexTest),
             "codex-cloud" => Ok(Self::CodexCloud),
+            "codex-test-cloud" => Ok(Self::CodexTestCloud),
             other => Err(TeamLoomError::InvalidInput(format!(
                 "unsupported AI engineer client '{other}'"
             ))),
@@ -91,7 +110,7 @@ pub struct DaemonLaunchSpec {
     pub worktree_dir: String,
     /// Optional session UUID for deterministic `--session-id` or `--resume`.
     pub session_id: Option<String>,
-    /// Optional cloud environment ID for `codex-cloud`.
+    /// Optional cloud environment ID for either Codex Cloud profile.
     pub cloud_env: Option<String>,
 }
 
@@ -150,36 +169,30 @@ pub fn build_cli_launch_command_with_policy(
             };
             format!("{cd_prefix}agy --model gemini-4-carbon --effort high{perm}{conv_flag}")
         }
-        ClientKind::Codex => {
+        ClientKind::Codex | ClientKind::CodexTest => {
+            let client = spec.client.as_str();
             let perm = if allow_permission_bypass {
                 " --dangerously-bypass-approvals-and-sandbox"
             } else {
                 ""
             };
             let resume_flag = match &spec.session_id {
-                Some(sid) => format!(" --resume {}", shell_single_quote(sid)),
+                Some(sid) => format!(" resume {}", shell_single_quote(sid)),
                 None => String::new(),
             };
-            format!("{cd_prefix}codex --model gpt-6.3-astra --effort max{perm}{resume_flag}")
+            format!(
+                r#"{cd_prefix}{client} --model gpt-6.3-astra -c 'model_reasoning_effort="max"'{perm}{resume_flag}"#
+            )
         }
-        ClientKind::CodexTest => {
-            let perm = if allow_permission_bypass {
-                " --dangerously-bypass-approvals-and-sandbox"
-            } else {
-                ""
-            };
-            let resume_flag = match &spec.session_id {
-                Some(sid) => format!(" --resume {}", shell_single_quote(sid)),
-                None => String::new(),
-            };
-            format!("{cd_prefix}codex-test --model gpt-6.3-astra --effort max{perm}{resume_flag}")
-        }
-        ClientKind::CodexCloud => {
+        ClientKind::CodexCloud | ClientKind::CodexTestCloud => {
             let env_flag = match &spec.cloud_env {
                 Some(e) => format!(" --env {}", shell_single_quote(e)),
                 None => String::new(),
             };
-            format!("{cd_prefix}codex cloud exec{env_flag}")
+            format!(
+                "{cd_prefix}{} --cloud exec{env_flag}",
+                spec.client.executable()
+            )
         }
     };
     Ok(cmd)
@@ -217,17 +230,20 @@ impl RuntimeController {
         timeout_ms: u64,
     ) -> Result<bool, TeamLoomError> {
         validate_identifier("pane_id", pane_id)?;
-        let remote_cmd = format!(
-            "tern wait {} --until idle={} --timeout {}",
-            shell_single_quote(pane_id),
-            idle_ms,
-            timeout_ms
-        );
-        let status = Self::run_shell(transport, &remote_cmd)?.status.success();
-        Ok(status)
+        // Tern uses milliseconds for the idle window but seconds for the deadline.
+        let idle = format!("idle={idle_ms}");
+        let timeout = timeout_ms.div_ceil(1_000).max(1).to_string();
+        Ok(Self::terminal(
+            transport,
+            "tern",
+            &["wait", pane_id, "--until", &idle, "--timeout", &timeout],
+        )?
+        .status
+        .success())
     }
 
-    /// Capture the last `lines` of terminal output from `pane_id`.
+    /// Preserve the multiplexer exit status: piping failed capture through a successful
+    /// tail command could authorize a wake based on incomplete output.
     pub fn capture_pane(
         &self,
         transport: &HostTransport,
@@ -237,32 +253,31 @@ impl RuntimeController {
     ) -> Result<String, TeamLoomError> {
         validate_identifier("pane_id", pane_id)?;
         let capped = lines.clamp(1, 500);
-        let remote_cmd = match multiplexer {
-            MultiplexerKind::Tern => format!(
-                "tern capture {} | tail -n {}",
-                shell_single_quote(pane_id),
-                capped
-            ),
-            MultiplexerKind::Tmux => format!(
-                "tmux capture-pane -p -t {} -S -{}",
-                shell_single_quote(pane_id),
-                capped
-            ),
+        let out = match multiplexer {
+            MultiplexerKind::Tern => Self::terminal(transport, "tern", &["capture", pane_id])?,
+            MultiplexerKind::Tmux => Self::terminal(
+                transport,
+                "tmux",
+                &[
+                    "capture-pane",
+                    "-p",
+                    "-t",
+                    pane_id,
+                    "-S",
+                    &format!("-{capped}"),
+                ],
+            )?,
         };
-        let out = Self::run_shell(transport, &remote_cmd)?;
         if !out.status.success() {
-            return Err(TeamLoomError::Io(
-                String::from_utf8_lossy(&out.stderr).trim().to_string(),
-            ));
+            return Err(TeamLoomError::Io("terminal capture failed".into()));
         }
-        Ok(String::from_utf8_lossy(&out.stdout).to_string())
+        let screen = String::from_utf8(out.stdout)
+            .map_err(|_| TeamLoomError::Io("invalid terminal capture".into()))?;
+        let start = screen.lines().count().saturating_sub(capped);
+        Ok(screen.lines().skip(start).collect::<Vec<_>>().join("\n"))
     }
 
-    /// Deliver a busy-safe single-line A2A wakeup notice into `pane_id` (`O2`, `C13`, `C14`).
-    ///
-    /// Inspects the captured screen before typing and refuses (`Ok(false)`) whenever the pane
-    /// displays an approval/confirmation dialog, is actively executing, or lacks an empty agent
-    /// input prompt (`❯` or `>`).
+    /// Deliver a single-line A2A notice only to an empty, idle agent prompt (O2, C13, C14).
     pub fn inject_wake_notice(
         &self,
         transport: &HostTransport,
@@ -274,61 +289,118 @@ impl RuntimeController {
     ) -> Result<bool, TeamLoomError> {
         let notice = build_wake_notice(recipient_team, sender_team, msg_id)?;
         validate_identifier("pane_id", pane_id)?;
-        let screen = match self.capture_pane(transport, multiplexer, pane_id, 20) {
-            Ok(s) => s,
-            Err(_) => return Ok(false),
-        };
-        if !is_safe_empty_agent_prompt(&screen) {
-            return Ok(false);
-        }
-        if multiplexer == MultiplexerKind::Tern
-            && !self.wait_pane_idle(transport, pane_id, 500, 2_000)?
-        {
-            return Ok(false);
-        }
-        let remote_cmd = match multiplexer {
-            MultiplexerKind::Tern => format!(
-                "tern send {} text {} && tern send {} keys Enter",
-                shell_single_quote(pane_id),
-                shell_single_quote(&notice),
-                shell_single_quote(pane_id)
-            ),
-            MultiplexerKind::Tmux => format!(
-                "tmux send-keys -t {} -l {} && tmux send-keys -t {} Enter",
-                shell_single_quote(pane_id),
-                shell_single_quote(&notice),
-                shell_single_quote(pane_id)
-            ),
-        };
-        let out = Self::run_shell(transport, &remote_cmd)?;
-        Ok(out.status.success())
+        self.submit(transport, multiplexer, pane_id, &notice, |_| Ok(true))
     }
 
-    fn run_shell(
+    /// The relay verifies its registration and queue immediately before typing and submitting.
+    /// Failure after typing deliberately leaves an unsubmitted line for manual reconciliation.
+    pub(crate) fn submit(
+        &self,
         transport: &HostTransport,
-        script: &str,
-    ) -> Result<std::process::Output, TeamLoomError> {
-        match transport {
-            HostTransport::Local => Command::new("/bin/sh")
-                .args(["-c", script])
-                .output()
-                .map_err(TeamLoomError::from),
-            HostTransport::Ssh { target } => {
-                validate_identifier("ssh_target", target)?;
-                Command::new("ssh")
-                    .args(["-T", "-o", "BatchMode=yes", target, script])
-                    .output()
-                    .map_err(TeamLoomError::from)
+        mux: MultiplexerKind,
+        pane: &str,
+        text: &str,
+        mut authorize: impl FnMut(&str) -> Result<bool, TeamLoomError>,
+    ) -> Result<bool, TeamLoomError> {
+        for expected in ["", text] {
+            if mux == MultiplexerKind::Tern && !self.wait_pane_idle(transport, pane, 500, 2_000)? {
+                return Ok(false);
+            }
+            let Ok(screen) = self.capture_pane(transport, mux, pane, 40) else {
+                return Ok(false);
+            };
+            let Some(history) = prompt_history(&screen, expected) else {
+                return Ok(false);
+            };
+            if !authorize(history)? {
+                return Ok(false);
+            }
+            // The durable reservation can wait for a competing DB writer. Discard the
+            // old observation if anything changed while acquiring permission.
+            let Ok(latest) = self.capture_pane(transport, mux, pane, 40) else {
+                return Ok(false);
+            };
+            if latest != screen {
+                return Ok(false);
+            }
+            let typing = expected.is_empty();
+            let out = match (mux, typing) {
+                (MultiplexerKind::Tern, true) => {
+                    Self::terminal(transport, "tern", &["send", pane, "text", text])?
+                }
+                (MultiplexerKind::Tern, false) => {
+                    Self::terminal(transport, "tern", &["send", pane, "keys", "Enter"])?
+                }
+                (MultiplexerKind::Tmux, true) => {
+                    Self::terminal(transport, "tmux", &["send-keys", "-t", pane, "-l", text])?
+                }
+                (MultiplexerKind::Tmux, false) => {
+                    Self::terminal(transport, "tmux", &["send-keys", "-t", pane, "Enter"])?
+                }
+            };
+            if !out.status.success() {
+                return Ok(false);
             }
         }
+        Ok(true)
+    }
+
+    fn terminal(
+        transport: &HostTransport,
+        tool: &str,
+        args: &[&str],
+    ) -> Result<Output, TeamLoomError> {
+        let mut cmd = match transport {
+            HostTransport::Local => {
+                let mut cmd = Command::new(tool);
+                cmd.args(args);
+                cmd
+            }
+            HostTransport::Ssh { target } => {
+                validate_identifier("ssh_target", target)?;
+                // SSH hands its command to the remote shell. Tool names are constants.
+                let quoted: Vec<_> = args.iter().map(|s| shell_single_quote(s)).collect();
+                let mut cmd = Command::new("ssh");
+                cmd.args([
+                    "-T",
+                    "-o",
+                    "BatchMode=yes",
+                    "-o",
+                    "ConnectTimeout=5",
+                    "-o",
+                    "StrictHostKeyChecking=yes",
+                    "-o",
+                    "ClearAllForwardings=yes",
+                    "-o",
+                    "ForwardAgent=no",
+                    "-o",
+                    "ServerAliveInterval=5",
+                    "-o",
+                    "ServerAliveCountMax=2",
+                    "--",
+                    target,
+                    &format!("{tool} {}", quoted.join(" ")),
+                ]);
+                cmd
+            }
+        };
+        cmd.env_remove("TEAMLOOM_TOKEN")
+            .env_remove("TEAMLOOM_OPERATOR_TOKEN")
+            .stdin(Stdio::null())
+            .output()
+            .map_err(TeamLoomError::from)
     }
 }
 
-/// Verify that captured terminal lines show an idle empty agent prompt (`❯` or `>`) and NEVER
-/// an approval/confirmation dialog or active turn (`O2`).
+/// Check only the current prompt, never an empty prompt in the scrollback.
 pub fn is_safe_empty_agent_prompt(captured: &str) -> bool {
+    prompt_history(captured, "").is_some()
+}
+
+/// Return the history before a complete prompt. Unknown footer or continuation text is a draft.
+fn prompt_history<'a>(captured: &'a str, expected: &str) -> Option<&'a str> {
     let lower = captured.to_ascii_lowercase();
-    let dialog_markers = [
+    let blocked = [
         "allow this",
         "1. yes",
         "2. no",
@@ -336,14 +408,67 @@ pub fn is_safe_empty_agent_prompt(captured: &str) -> bool {
         "(y/n)",
         "do you want to proceed",
         "esc to interrupt",
+        "esc to cancel",
+        "enter to confirm",
         "password:",
         "passphrase:",
-    ];
-    if dialog_markers.iter().any(|m| lower.contains(m)) {
-        return false;
+    ]
+    .iter()
+    .any(|m| lower.contains(m));
+    let mut tail = captured.trim_end();
+    // Agent clients can render a status bar below the editor's closing rule.
+    if let Some((top, last)) = tail.rsplit_once('\n') {
+        let last = last.trim();
+        if last == "? for shortcuts" || last.starts_with("⏵⏵ ") || last.ends_with("context left")
+        {
+            let (_, divider) = top.rsplit_once('\n')?;
+            if !is_rule(divider) {
+                return None;
+            }
+            tail = top;
+        }
     }
-    captured.lines().any(|line| {
-        let trimmed = line.trim_matches(|c: char| c.is_whitespace() || c == '\u{00a0}');
-        trimmed == "❯" || trimmed == ">"
-    })
+    if let Some((top, last)) = tail.rsplit_once('\n') {
+        if is_rule(last) {
+            tail = top.trim_end();
+        }
+    }
+    let mut current = tail;
+    loop {
+        let (history, line) = current.rsplit_once('\n').unwrap_or(("", current));
+        if let Some(input) = line.trim_start().strip_prefix(['❯', '›', '»', '>']) {
+            // A bare '>' is also a shell continuation prompt. Require the editor frame.
+            if line.trim_start().starts_with('>')
+                && !history.lines().next_back().is_some_and(is_rule)
+            {
+                return None;
+            }
+            // A prompt-like continuation inside a multiline draft is ambiguous.
+            if history
+                .lines()
+                .rev()
+                .take_while(|row| !is_rule(row))
+                .any(|row| row.trim_start().starts_with(['❯', '›', '»', '>']))
+            {
+                return None;
+            }
+            let wrapped = &tail[current.len()..];
+            let exact = if wrapped.is_empty() {
+                input.trim_start() == expected
+            } else {
+                // A soft-wrapped notice may span rows. Never accept extra input.
+                format!("{}{}", input.trim_start(), wrapped.replace('\n', "")) == expected
+            };
+            return safe_prompt(exact, blocked).then_some(history);
+        }
+        if history.is_empty() {
+            return None;
+        }
+        current = history;
+    }
+}
+
+pub(crate) fn is_rule(line: &str) -> bool {
+    let line = line.trim();
+    line.len() >= 9 && line.chars().all(|ch| ch == '─' || ch == '━')
 }

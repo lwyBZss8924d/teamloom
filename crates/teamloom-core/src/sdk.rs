@@ -70,7 +70,7 @@ pub fn pm_scrum(
             "tripped_gate_loop" => tripped_prs.push(c.pr_number),
             _ => {
                 if store
-                    .request_merge_permit(c.pr_number, Some(pm_header_team), false, now_ms)
+                    .check_merge_readiness(c.pr_number, Some(pm_header_team), false, now_ms)
                     .is_ok()
                 {
                     merge_ready_prs.push(c.pr_number);

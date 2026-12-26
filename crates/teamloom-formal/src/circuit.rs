@@ -139,6 +139,39 @@ pub enum CircuitError {
     CounterOverflow,
 }
 
+/// If a repository is authoritative, an optional caller patch must agree with its result.
+/// The caller computes equality over the full verbatim patch IDs, before any numeric projection.
+pub fn check_patch_evidence(
+    from_repo: bool,
+    supplied: bool,
+    same_patch: bool,
+) -> (res: Result<(), CircuitError>)
+    ensures
+        (res is Ok) <==> ((from_repo || supplied) && (!(from_repo && supplied) || same_patch)),
+        (!from_repo && !supplied) ==> res == Err(CircuitError::InvalidZeroIdentity),
+        (from_repo && supplied && !same_patch) ==> res == Err(CircuitError::StalePatchTarget),
+{
+    if !from_repo && !supplied {
+        Err(CircuitError::InvalidZeroIdentity)
+    } else if from_repo && supplied && !same_patch {
+        Err(CircuitError::StalePatchTarget)
+    } else {
+        Ok(())
+    }
+}
+
+/// Non-vacuity witness for repository-only, legacy and corroborated patch evidence.
+pub fn witness_patch_evidence() -> (ok: bool)
+    ensures
+        ok,
+{
+    check_patch_evidence(true, false, false).is_ok()
+        && check_patch_evidence(false, true, false).is_ok()
+        && check_patch_evidence(true, true, true).is_ok()
+        && check_patch_evidence(true, true, false).is_err()
+        && check_patch_evidence(false, false, true).is_err()
+}
+
 /// Spec predicate: caller holds independent `pm-pair` Judge or human `Operator` authority (`C2b`, `C2c`, `T6`).
 pub open spec fn is_authorized_judge_or_operator(
     caller_team: u32,
@@ -570,6 +603,11 @@ pub fn step_record_review(
     verdict: GateVerdict,
 ) -> (res: Result<CircuitOutcome, CircuitError>)
     ensures
+        (verdict == GateVerdict::Hold && prior.objection_count < u32::MAX
+            && prior.status != CircuitStatus::Merged && prior.status != CircuitStatus::Abandoned
+            && target_patch_id == prior.patch_id
+            && (if is_delivery_gate { prior.delivery_team } else { prior.verifier_team }) == Some(reviewer_team))
+            ==> res is Ok,
         (prior.status == CircuitStatus::Merged || prior.status == CircuitStatus::Abandoned)
             ==> res == Err(CircuitError::CircuitTerminal),
         (prior.status != CircuitStatus::Merged
@@ -673,14 +711,16 @@ pub fn step_record_review(
             res->Ok_0.state.status != CircuitStatus::Merged
             && res->Ok_0.state.status != CircuitStatus::Abandoned
         ),
-        res is Ok ==> law04_gates_independent(
+        res is Ok ==> ((verdict == GateVerdict::Hold &&
+            (if is_delivery_gate { prior.delivery_team } else { prior.verifier_team }) == Some(reviewer_team))
+            || law04_gates_independent(
             res->Ok_0.state.owner_team,
             active_pm_header,
             res->Ok_0.state.verifier_team,
             res->Ok_0.state.verifier_verdict,
             res->Ok_0.state.delivery_team,
             res->Ok_0.state.delivery_verdict,
-        ),
+        )),
 {
     if prior.status == CircuitStatus::Merged || prior.status == CircuitStatus::Abandoned {
         return Err(CircuitError::CircuitTerminal);
@@ -723,7 +763,9 @@ pub fn step_record_review(
         )
     };
 
-    if !check_law04_exec(
+    let previous = if is_delivery_gate { prior.delivery_team } else { prior.verifier_team };
+    let withdraw = verdict == GateVerdict::Hold && previous == Some(reviewer_team);
+    if !withdraw && !check_law04_exec(
         prior.owner_team,
         active_pm_header,
         next_ver_team,
@@ -852,7 +894,7 @@ pub fn step_judge_grant_round(
 
 /// Bounded Judge `accept_residuals(target_patch_id)` (`T6`, `T12`):
 /// Waives a `verifier` `Hold` for `target_patch_id` ONLY (never waiving `ci_state == Success`
-/// and never waiving `delivery_verdict == Pass`!), consuming 1 grant from `max_judge_grants`.
+/// and never waiving `delivery_verdict == Pass`!), without granting a repair round.
 pub fn step_judge_accept_residuals(
     prior: CircuitState,
     caller_team: u32,
@@ -901,20 +943,18 @@ pub fn step_judge_accept_residuals(
             )
             && has_rationale
             && target_patch_id == prior.patch_id
-            && prior.verifier_verdict == GateVerdict::Hold
-            && prior.judge_grants_used < prior.max_judge_grants)
+            && prior.verifier_verdict == GateVerdict::Hold)
             ==> (res is Ok),
         (res is Ok) ==> (
             has_rationale
             && target_patch_id == prior.patch_id
             && prior.verifier_verdict == GateVerdict::Hold
-            && prior.judge_grants_used < prior.max_judge_grants
             && res->Ok_0.state.head_id == prior.head_id
             && res->Ok_0.state.patch_id == prior.patch_id
             && res->Ok_0.state.owner_team == prior.owner_team
             && res->Ok_0.state.objection_count == prior.objection_count
             && res->Ok_0.state.max_objections == prior.max_objections
-            && res->Ok_0.state.judge_grants_used == prior.judge_grants_used + 1
+            && res->Ok_0.state.judge_grants_used == prior.judge_grants_used
             && res->Ok_0.state.residual_accepted_patch_id == Some(prior.patch_id)
             && res->Ok_0.state.override_objection_granted == Some(prior.objection_count)
             && res->Ok_0.state.ci_state == prior.ci_state
@@ -949,10 +989,6 @@ pub fn step_judge_accept_residuals(
     if prior.verifier_verdict != GateVerdict::Hold {
         return Err(CircuitError::NoStandingObjectionToAccept);
     }
-    if prior.judge_grants_used >= prior.max_judge_grants {
-        return Err(CircuitError::JudgeGrantBudgetExhausted);
-    }
-    let next_used = prior.judge_grants_used + 1;
     let next_status = if prior.objection_count > 0 {
         CircuitStatus::Remediating
     } else {
@@ -960,7 +996,6 @@ pub fn step_judge_accept_residuals(
     };
     Ok(CircuitOutcome {
         state: CircuitState {
-            judge_grants_used: next_used,
             residual_accepted_patch_id: Some(prior.patch_id),
             override_objection_granted: Some(prior.objection_count),
             status: next_status,
@@ -996,7 +1031,7 @@ pub fn check_request_merge_permit(
             && Some(requester_team) != prior.delivery_team
             && law04_gates_independent(
                 prior.owner_team,
-                requester_team,
+                active_pm_header,
                 prior.verifier_team,
                 prior.verifier_verdict,
                 prior.delivery_team,
@@ -1005,6 +1040,10 @@ pub fn check_request_merge_permit(
             && all_merge_gates_green_spec(prior))
             ==> (res is Ok),
         res is Ok ==> (
+            active_pm_header != prior.owner_team
+            && Some(active_pm_header) != prior.verifier_team
+            && Some(active_pm_header) != prior.delivery_team
+            &&
             (requester_role == ActorRole::Operator
                 || (requester_role == ActorRole::PmHeader && requester_team == active_pm_header))
             && prior.status != CircuitStatus::TrippedGateLoop
@@ -1024,16 +1063,15 @@ pub fn check_request_merge_permit(
     if prior.status == CircuitStatus::TrippedGateLoop {
         return Err(CircuitError::CircuitTrippedOrClosed);
     }
-    if !is_operator
-        && (requester_team == prior.owner_team
+    if active_pm_header == prior.owner_team
             || !check_law04_exec(
                 prior.owner_team,
-                requester_team,
+                active_pm_header,
                 prior.verifier_team,
                 prior.verifier_verdict,
                 prior.delivery_team,
                 prior.delivery_verdict,
-            ))
+            )
     {
         return Err(CircuitError::Law04ActorCollision);
     }
@@ -1275,6 +1313,20 @@ pub fn witness_circuit_reachable_states() -> (ok: bool)
         Err(_) => return false,
     };
     assert(init.state.status == CircuitStatus::Open);
+    let mut legacy = init.state;
+    legacy.ci_state = CiState::Success;
+    legacy.verifier_team = Some(20);
+    legacy.verifier_verdict = GateVerdict::Pass;
+    legacy.delivery_team = Some(30);
+    legacy.delivery_verdict = GateVerdict::Hold;
+    let _rebound = crate::repository::first_sync(legacy);
+    assert(_rebound.ci_state == CiState::Pending);
+    assert(_rebound.verifier_verdict != GateVerdict::Pass);
+    assert(_rebound.delivery_verdict == GateVerdict::Hold);
+    if step_record_review(legacy, 20, false, 20, 5001, GateVerdict::Hold).is_err() {
+        return false;
+    }
+
 
     // Patch A (5001) Hold -> objection_count == 1 (Remediating).
     let r1 = match step_record_review(init.state, 1, false, 20, 5001, GateVerdict::Hold) {

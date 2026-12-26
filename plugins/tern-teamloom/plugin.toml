@@ -1,7 +1,7 @@
 schema = 1
 id = "teamloom"
 name = "TeamLoom Cockpit"
-version = "0.1.0"
+version = "0.3.0"
 description = "PM control plane for persistent agent teams, duplex A2A, Symphony pools, and formally verified PR circuits."
 icon = "merge"
 host = "host.luau"

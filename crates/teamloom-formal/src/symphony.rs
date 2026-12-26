@@ -98,6 +98,7 @@ pub enum SymphonyError {
     UncertainRequiresRecovery,
     BuilderReviewerPoolCollision,
     UnresolvedDependencies,
+    PoolUnavailable,
     PoolCapacityExhausted,
     GlobalConcurrencyExhausted,
     OpenTreesExhausted,
@@ -108,6 +109,9 @@ pub enum SymphonyError {
     StaleIssueVersion,
     InvalidTransition,
     DistinctReviewerRequired,
+    CircuitOwnsPhase,
+    LeaseNotHeld,
+    PlanConflict,
     PointsUnderflow,
     VersionOverflow,
 }
@@ -205,6 +209,173 @@ pub fn derive_pr_symphony_phase(
     }
 }
 
+/// Resolve the effective phase at every boundary, even for inconsistent imports.
+/// Missing circuit evidence cannot advance a PR through its system-owned phases.
+pub fn effective_issue_phase(
+    stored: SymphonyPhase,
+    is_pr: bool,
+    circuit: Option<CircuitState>,
+) -> (view: SymphonyPhase)
+    ensures
+        !is_pr || !is_final_phase_spec(stored) ==> view == stored,
+        is_pr && is_final_phase_spec(stored) && circuit is None ==> view == SymphonyPhase::Review,
+        is_pr && (view == SymphonyPhase::Lab || view == SymphonyPhase::Accept) ==>
+            circuit is Some && circuit->Some_0.status == CircuitStatus::Merged,
+{
+    if !is_pr || stored == SymphonyPhase::Prepare || stored == SymphonyPhase::Join {
+        return stored;
+    }
+    match circuit {
+        Some(c) => derive_pr_symphony_phase(stored, c),
+        None => SymphonyPhase::Review,
+    }
+}
+
+/// Gate each review, lab or acceptance against all historical builders and the PR owner.
+/// On success return one known builder for the existing point-accounting transition.
+pub fn independent_reviewer(
+    actor: u32,
+    builders: &[u32],
+    owner: Option<u32>,
+) -> (r: Result<u32, SymphonyError>)
+    ensures
+        r is Ok ==> (
+            r->Ok_0 != actor && owner != Some(actor)
+            && (builders@.contains(r->Ok_0) || owner == Some(r->Ok_0))
+            && !builders@.contains(actor)
+        ),
+        (builders@.len() == 0 && owner is None) ==> r is Err,
+        owner != Some(actor) && !builders@.contains(actor)
+            && (builders@.len() > 0 || owner is Some) ==> r is Ok,
+{
+    if owner == Some(actor) {
+        return Err(SymphonyError::DistinctReviewerRequired);
+    }
+    let mut i = 0;
+    while i < builders.len()
+        invariant
+            i <= builders@.len(),
+            forall |j: int| 0 <= j < i ==> builders@[j] != actor,
+        decreases builders.len() - i,
+    {
+        if builders[i] == actor {
+            return Err(SymphonyError::DistinctReviewerRequired);
+        }
+        i += 1;
+    }
+    if !builders.is_empty() {
+        assert(builders@.contains(builders@[0]));
+        return Ok(builders[0]);
+    }
+    match owner {
+        Some(team) => Ok(team),
+        None => Err(SymphonyError::DistinctReviewerRequired),
+    }
+}
+
+/// Only the current unexpired holder may submit a phase or its acceptance.
+pub fn check_submission(
+    state: SymphonyIssueState,
+    expected: u64,
+    is_holder: bool,
+    now: u64,
+) -> (r: Result<(), SymphonyError>)
+    ensures
+        r is Ok <==> (
+            state.stage == SymphonyStage::Active && state.version == expected && is_holder
+            && state.lease_expires_ms is Some && now < state.lease_expires_ms->Some_0
+            && (!state.is_pr_kind || (state.phase != SymphonyPhase::Review
+                && state.phase != SymphonyPhase::Ci && state.phase != SymphonyPhase::Merge))
+        ),
+        state.version != expected ==> r == Err(SymphonyError::StaleIssueVersion),
+{
+    if state.version != expected {
+        return Err(SymphonyError::StaleIssueVersion);
+    }
+    if state.stage != SymphonyStage::Active || !is_holder {
+        return Err(SymphonyError::LeaseNotHeld);
+    }
+    if circuit_controls(state.is_pr_kind, state.phase) {
+        return Err(SymphonyError::CircuitOwnsPhase);
+    }
+    match state.lease_expires_ms {
+        Some(end) if now < end => Ok(()),
+        _ => Err(SymphonyError::LeaseNotHeld),
+    }
+}
+
+/// A worker cannot claim or submit any PR phase owned by repository events.
+fn circuit_controls(is_pr: bool, phase: SymphonyPhase) -> (yes: bool)
+    ensures yes <==> is_pr && (phase == SymphonyPhase::Review
+        || phase == SymphonyPhase::Ci || phase == SymphonyPhase::Merge),
+{
+    is_pr && (phase == SymphonyPhase::Review
+        || phase == SymphonyPhase::Ci || phase == SymphonyPhase::Merge)
+}
+
+/// Only a first registration inserts. An exact retry observes the current item.
+pub fn register_plan(previous_matches: Option<bool>, same_pool: bool) -> (r: Result<bool, SymphonyError>)
+    ensures
+        r == Ok(true) <==> previous_matches is None && !same_pool,
+        r == Ok(false) <==> previous_matches == Some(true),
+        previous_matches == Some(false) ==> r == Err(SymphonyError::PlanConflict),
+{
+    match previous_matches {
+        Some(true) => Ok(false),
+        Some(false) => Err(SymphonyError::PlanConflict),
+        None if same_pool => Err(SymphonyError::BuilderReviewerPoolCollision),
+        None => Ok(true),
+    }
+}
+
+/// A plan amendment may link a change once or adjust an unoffered item's weight.
+/// No amendment is allowed during a lease or after the review has completed.
+pub fn amend_plan(
+    state: SymphonyIssueState, expected: u64, replaces_link: bool, changes_weight: bool, was_claimed: bool,
+) -> (r: Result<u64, SymphonyError>)
+    ensures
+        r is Ok <==> (state.version == expected && state.version < u64::MAX
+            && state.stage == SymphonyStage::Backlog && !state.accepted && !replaces_link
+            && (state.phase == SymphonyPhase::Prepare || state.phase == SymphonyPhase::Join
+                || state.phase == SymphonyPhase::Review)
+            && (changes_weight ==> (!was_claimed && state.phase == SymphonyPhase::Prepare))),
+        r is Ok ==> r->Ok_0 == state.version + 1,
+{
+    if state.version != expected {
+        return Err(SymphonyError::StaleIssueVersion);
+    }
+    if state.stage != SymphonyStage::Backlog || state.accepted || replaces_link
+        || (state.phase != SymphonyPhase::Prepare && state.phase != SymphonyPhase::Join
+            && state.phase != SymphonyPhase::Review)
+        || (changes_weight && (was_claimed || state.phase != SymphonyPhase::Prepare)) {
+        return Err(SymphonyError::PlanConflict);
+    }
+    match state.version.checked_add(1) {
+        Some(v) => Ok(v),
+        None => Err(SymphonyError::VersionOverflow),
+    }
+}
+
+#[cfg(verus_only)]
+fn witness_issue_lifecycle() {
+    let state = SymphonyIssueState { is_pr_kind: false, phase: SymphonyPhase::Prepare,
+        stage: SymphonyStage::Backlog, builder_pool: 1, review_pool: 2, weight_points: 5,
+        version: 1, lease_expires_ms: None, accepted: false };
+    let lease = SymphonyIssueState { stage: SymphonyStage::Active, lease_expires_ms: Some(12), ..state };
+    let builders = [1u32, 2u32];
+    let reviewer = independent_reviewer(3, &builders, None);
+    let builder = independent_reviewer(1, &builders, None);
+    let submit = check_submission(lease, 1, true, 10);
+    let expired = check_submission(lease, 1, true, 12);
+    let replay = register_plan(Some(true), false);
+    let create = register_plan(None, false);
+    let amendment = amend_plan(state, 1, false, true, false);
+    let unlinked = effective_issue_phase(SymphonyPhase::Accept, true, None);
+    assert(reviewer is Ok && builder is Err && submit is Ok && expired is Err);
+    assert(replay == Ok(false) && create == Ok(true) && amendment == Ok(2));
+    assert(unlinked == SymphonyPhase::Review);
+}
+
 /// Select the assigned execution pool for `phase` (`Prepare`/`Join` -> `builder_pool`,
 /// `Review..Accept` -> `review_pool`).
 pub fn pool_for_phase(
@@ -262,6 +433,8 @@ pub fn check_dispatch_eligibility(
         mode == ProjectMode::Frozen ==> res == Err(SymphonyError::ProjectFrozen),
         (mode != ProjectMode::Frozen && issue.stage == SymphonyStage::Uncertain)
             ==> res == Err(SymphonyError::UncertainRequiresRecovery),
+        res is Ok && issue.is_pr_kind ==> (issue.phase != SymphonyPhase::Review
+            && issue.phase != SymphonyPhase::Ci && issue.phase != SymphonyPhase::Merge),
         (res is Ok && is_final_phase_spec(issue.phase))
             ==> (issue.builder_pool != issue.review_pool && res->Ok_0 == issue.review_pool),
         res is Ok ==> (
@@ -280,6 +453,9 @@ pub fn check_dispatch_eligibility(
     }
     if issue.stage != SymphonyStage::Backlog && issue.stage != SymphonyStage::Offered {
         return Err(SymphonyError::StageNotEligible);
+    }
+    if circuit_controls(issue.is_pr_kind, issue.phase) {
+        return Err(SymphonyError::CircuitOwnsPhase);
     }
     let is_final = match issue.phase {
         SymphonyPhase::Prepare | SymphonyPhase::Join => false,

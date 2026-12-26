@@ -165,6 +165,7 @@ async fn http_auth_symphony_single_truth_pipeline_kanban_cas_and_board_pairing()
         })
         .expect("pool 2");
 
+    let diff = "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-old\n+new\n";
     let (st_pr, pr_json) = send_json(
         &app,
         Method::POST,
@@ -177,11 +178,14 @@ async fn http_auth_symphony_single_truth_pipeline_kanban_cas_and_board_pairing()
             "owner_team": "builder-1",
             "head_sha": HEAD_1,
             "base_sha": BASE_1,
-            "diff_text": "diff --git a/a.rs b/a.rs\n+pub fn ok() {}\n"
+            "diff_text": diff
         })),
     )
     .await;
     assert_eq!(st_pr, StatusCode::OK);
+    store
+        .sync_pr_head(42, HEAD_1, BASE_1, diff.as_bytes(), 990)
+        .expect("confirm head");
     let patch_hash = pr_json["patch_hash"]
         .as_str()
         .expect("patch_hash")
@@ -311,6 +315,18 @@ async fn http_auth_symphony_single_truth_pipeline_kanban_cas_and_board_pairing()
             .1,
         "merge"
     );
+
+    let (st_permit, grant) = send_json(
+        &app,
+        Method::POST,
+        "/api/scrum/merge-permit",
+        Some("tok-h1"),
+        None,
+        Some(serde_json::json!({"pr_number":42,"requester_team":"header-1","head_sha":HEAD_1})),
+    )
+    .await;
+    assert_eq!(st_permit, StatusCode::OK, "{grant}");
+    assert!(grant["permit_id"].is_string());
 
     send_json(
         &app,
@@ -505,4 +521,330 @@ async fn cleanup_requires_a_complete_unpinned_snapshot() {
         .apply_kanban_sprint("work", Some(7), vec![card("done")], "operator", 4600)
         .expect("done");
     assert!(store.check_cleanable("volume:v").is_err());
+}
+
+#[tokio::test]
+async fn anonymous_board_only_trusts_opted_in_direct_peers() {
+    use axum::extract::ConnectInfo;
+    use axum::Extension;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let store =
+        Arc::new(TeamLoomStore::open_in_memory(tmp.path(), "operator-token").expect("store"));
+    let default = build_router(store.clone());
+    let lan = teamloom_server::build_router_with_board_policy(store, true);
+    let board = "/api/board/state";
+    let external = Ipv4Addr::new(203, 0, 113, 1);
+    for (router, peer, expected) in [
+        (&default, Some(Ipv4Addr::LOCALHOST.into()), 401),
+        (&lan, None, 401),
+        (&lan, Some(IpAddr::from(external)), 401),
+        (&lan, Some(external.to_ipv6_mapped().into()), 401),
+        (&lan, Some(Ipv6Addr::UNSPECIFIED.into()), 401),
+        (&lan, Some(Ipv6Addr::LOCALHOST.into()), 200),
+        (&lan, Some(Ipv4Addr::LOCALHOST.into()), 200),
+        (&lan, Some(Ipv4Addr::new(10, 1, 0, 1).into()), 200),
+        (&lan, Some(Ipv4Addr::new(172, 16, 0, 1).into()), 200),
+        (&lan, Some(Ipv4Addr::new(172, 32, 0, 1).into()), 401),
+        (
+            &lan,
+            Some(Ipv4Addr::new(192, 168, 1, 1).to_ipv6_mapped().into()),
+            200,
+        ),
+    ] {
+        let mut app = router.clone();
+        if let Some(ip) = peer {
+            app = app.layer(Extension(ConnectInfo(SocketAddr::new(ip, 1234))));
+        }
+        let (status, _) = send_json(&app, Method::GET, board, None, None, None).await;
+        assert_eq!(status.as_u16(), expected, "{peer:?}");
+        for path in ["/api/status", "/api/kanban/sprints"] {
+            assert_eq!(
+                send_json(&app, Method::GET, path, None, None, None).await.0,
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        let req = Request::builder()
+            .uri(board)
+            .header("X-Forwarded-For", "127.0.0.1")
+            .body(Body::empty())
+            .expect("spoofed request");
+        assert_eq!(
+            app.oneshot(req).await.expect("response").status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+}
+
+#[tokio::test]
+async fn filtered_read_only_board_enforces_archive_and_hides_worker_data() {
+    use axum::extract::ConnectInfo;
+    use axum::Extension;
+    use serde_json::json;
+    use std::net::SocketAddr;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let store =
+        Arc::new(TeamLoomStore::open_in_memory(tmp.path(), "operator-token").expect("store"));
+    store
+        .upsert_seat(
+            "header",
+            "pm-header",
+            "worker",
+            "cli",
+            Some("session-value"),
+            None,
+            Some("/private/path"),
+            "active",
+            None,
+            None,
+            Some("seat-token"),
+            10,
+        )
+        .expect("header");
+    let app = teamloom_server::build_router_with_board_policy(store.clone(), true).layer(
+        Extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 1000)))),
+    );
+    let bind = "/api/kanban/project";
+    let apply = "/api/kanban/apply";
+    let op = Some("operator-token");
+    let update = |scope: &str| {
+        json!({
+            "scope":scope, "actor":"header", "cards":[{
+                "card_id":"task","state":"active","title":format!("Title of {scope}"),
+                "evidence_ref":"private-evidence", "result_summary":"Do not publish /private/trace",
+                "owner_team":"header"
+            }]
+        })
+    };
+    for scope in ["spring", "fall"] {
+        assert_eq!(
+            send_json(&app, Method::POST, apply, op, None, Some(update(scope)))
+                .await
+                .0,
+            StatusCode::OK
+        );
+    }
+    let archive = json!({"project":"history","scopes":["spring"],"freeze":true});
+    for (token, status) in [(None, 401), (Some("seat-token"), 403), (op, 200)] {
+        let got = send_json(&app, Method::POST, bind, token, None, Some(archive.clone()))
+            .await
+            .0;
+        assert_eq!(got.as_u16(), status);
+    }
+    let add = json!({"project":"history","scopes":["fall"]});
+    assert_eq!(
+        send_json(&app, Method::POST, bind, op, None, Some(add))
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    for (token, expected) in [(None, 401), (Some("seat-token"), 409), (op, 409)] {
+        let got = send_json(
+            &app,
+            Method::POST,
+            apply,
+            token,
+            None,
+            Some(update("spring")),
+        )
+        .await
+        .0;
+        assert_eq!(got.as_u16(), expected);
+    }
+    assert_eq!(
+        send_json(&app, Method::POST, apply, op, None, Some(update("fall")))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let view = "/api/board/state?project=history";
+    let (status, archived) = send_json(&app, Method::GET, view, None, None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(archived["project_mode"], "frozen");
+    assert_eq!(archived["kanban_projects"][0]["frozen"], true);
+    assert_eq!(archived["kanban_sprints"][0]["version"], 1);
+    let text = archived.to_string();
+    assert!(text.contains("Title of spring"));
+    for hidden in [
+        "Title of fall",
+        "session-value",
+        "/private/",
+        "private-evidence",
+        "seat-token",
+        "operator-token",
+    ] {
+        assert!(!text.contains(hidden), "leaked {hidden}");
+    }
+    let all = send_json(&app, Method::GET, "/api/board/state", None, None, None)
+        .await
+        .1;
+    assert_eq!(all["kanban_sprints"].as_array().expect("sprints").len(), 2);
+    let missing = send_json(
+        &app,
+        Method::GET,
+        "/api/board/state?project=oops",
+        None,
+        None,
+        None,
+    )
+    .await
+    .0;
+    assert_eq!(missing, StatusCode::NOT_FOUND);
+    let private = store.status_snapshot(20).expect("authenticated data");
+    assert_eq!(
+        private.teams[0].session_id.as_deref(),
+        Some("session-value")
+    );
+}
+
+#[tokio::test]
+async fn operator_pin_is_request_scoped_and_enforced_on_single_statement_writes() {
+    let temp = TempDir::new().expect("tempdir");
+    let store = TeamLoomStore::open_in_memory(temp.path(), "operator")
+        .expect("store")
+        .require_operator_epoch(true);
+    let app = build_router(Arc::new(store));
+    for (values, expected) in [
+        (vec![], StatusCode::CONFLICT),
+        (vec!["stale"], StatusCode::BAD_REQUEST),
+        (vec!["1", "1"], StatusCode::BAD_REQUEST),
+        (vec!["0"], StatusCode::CONFLICT),
+        (vec!["1"], StatusCode::OK),
+        (vec!["2"], StatusCode::CONFLICT),
+    ] {
+        let mut req = Request::post("/api/workspace/artifacts")
+            .header(header::AUTHORIZATION, "Bearer operator")
+            .header(header::CONTENT_TYPE, "application/json");
+        for value in values {
+            req = req.header(teamloom_server::EXPECTED_EPOCH, value);
+        }
+        let req = req
+            .body(Body::from(
+                r#"{"rel_path":"example/name","content_utf8":"example"}"#,
+            ))
+            .expect("request");
+        let response = app.clone().oneshot(req).await.expect("put");
+        assert_eq!(response.status(), expected);
+    }
+    assert_eq!(
+        send_json(
+            &app,
+            Method::GET,
+            "/api/status",
+            Some("operator"),
+            None,
+            None
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn symphony_next_uses_the_same_kanban_edges_as_claim() {
+    let tmp = TempDir::new().expect("temp");
+    let store = Arc::new(TeamLoomStore::open_in_memory(tmp.path(), "operator").expect("store"));
+    let app = build_router(store.clone());
+    let request = |method, path, body| send_json(&app, method, path, Some("operator"), None, body);
+    let pool = "/api/symphony/pools";
+    let next = "/api/symphony/next";
+    let trend = "/api/symphony/evo-trend";
+    for uri in [pool, next, trend] {
+        assert_eq!(
+            send_json(&app, Method::GET, uri, None, None, None).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    for (path, body) in [
+        (
+            "/api/swarm/seats",
+            serde_json::json!({"team_name":"worker","role":"builder","host":"node","client":"codex","state":"active","seat_token":"test-seat"}),
+        ),
+        (
+            pool,
+            serde_json::json!({"pool_id":"builder","pool_num":1,"is_review_pool":false,"budget_cap_ms":45000,"used_ms":1000}),
+        ),
+        (
+            "/api/symphony/issues",
+            serde_json::json!({"issue_id":"child","title":"Title","builder_pool":1,"review_pool":2,"weight_points":1,"version":1,"is_pr_kind":false,"stored_phase":"join","stage":"backlog","accepted":false,"dependencies":["upstream/root"]}),
+        ),
+    ] {
+        let (status, value) = request(Method::POST, path, Some(body)).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+    }
+    let (_, cap) = request(Method::GET, pool, None).await;
+    assert_eq!(cap["pools"][0]["remaining_ms"], 44000);
+    let claim = || {
+        request(
+            Method::POST,
+            "/api/symphony/claim",
+            Some(serde_json::json!({"issue_id":"child","holder_team":"worker"})),
+        )
+    };
+    let (_, blocked) = request(Method::GET, next, None).await;
+    assert_eq!(
+        blocked["offers"][0]["blockers"][0],
+        "dependency:upstream/root:missing"
+    );
+    assert!(blocked["next"].is_null());
+    assert_eq!(claim().await.0, StatusCode::CONFLICT);
+    let card = serde_json::from_value(
+        serde_json::json!({"card_id":"root","title":"Build","state":"done","points":5}),
+    )
+    .expect("card");
+    store
+        .apply_kanban_sprint("upstream", None, vec![card], "admin", 2)
+        .expect("sprint");
+    let (_, ready) = request(Method::GET, next, None).await;
+    assert_eq!(ready["next"]["issue_id"], "child");
+    assert_eq!(
+        request(Method::GET, trend, None).await.1["trend"][0]["done_points"],
+        5
+    );
+    assert_eq!(claim().await.0, StatusCode::OK);
+    assert!(request(Method::GET, next, None).await.1["next"].is_null());
+    assert_eq!(
+        request(Method::GET, pool, None).await.1["pools"][0]["reserved"],
+        1
+    );
+}
+
+#[tokio::test]
+async fn split_viewer_exposes_only_direct_reads_on_known_hosts() {
+    use axum::extract::ConnectInfo;
+    use std::net::SocketAddr;
+    let dir = TempDir::new().expect("temp");
+    let store = Arc::new(TeamLoomStore::open_in_memory(dir.path(), "viewer-test").expect("store"));
+    let routes = teamloom_server::viewer_router(store, vec!["board.example:9000".into()]);
+    for (method, path, host, code) in [
+        (Method::GET, "/api/board/state", "board.example:9000", 200),
+        (Method::HEAD, "/board", "board.example:9000", 200),
+        (Method::GET, "/api/board/state", "unrelated.example", 403),
+        (Method::GET, "/api/status", "board.example:9000", 404),
+        (Method::POST, "/api/kanban/apply", "board.example:9000", 405),
+        (Method::POST, "/api/board/pair", "board.example:9000", 405),
+    ] {
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, host)
+            .extension(ConnectInfo(
+                "127.0.0.1:1000".parse::<SocketAddr>().expect("peer"),
+            ))
+            .body(Body::empty())
+            .expect("request");
+        assert_eq!(
+            routes
+                .clone()
+                .oneshot(request)
+                .await
+                .expect("reply")
+                .status()
+                .as_u16(),
+            code
+        );
+    }
 }

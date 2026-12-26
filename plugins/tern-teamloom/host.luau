@@ -36,9 +36,9 @@ local function refresh(state: State)
 		return
 	end
 	state.loading = true
-	local ok, err = pcall(function()
+	local ok = pcall(function()
 		tern.process.run(
-			{ "teamloom", "status" },
+			{ "teamloom", "board", "view" },
 			{
 				timeout_ms = CMD_TIMEOUT_MS,
 				env = { NO_COLOR = "1" },
@@ -57,12 +57,12 @@ local function refresh(state: State)
 						state.problem = nil
 						state.fetched = os.time()
 					else
-						state.problem = "Invalid JSON from teamloom status"
+						state.problem = "Invalid JSON from teamloom board view"
 					end
 				else
 					state.problem = if result.timed_out
-						then "Timed out running teamloom status"
-						else ("teamloom status exited " .. tostring(result.status))
+						then "Timed out running teamloom board view"
+						else ("teamloom board view exited " .. tostring(result.status))
 				end
 				state.cx:render()
 			end
@@ -70,7 +70,7 @@ local function refresh(state: State)
 	end)
 	if not ok then
 		state.loading = false
-		state.problem = "Spawn error: " .. tostring(err)
+		state.problem = "Cannot run teamloom board view"
 		state.cx:render()
 	end
 end
@@ -86,13 +86,17 @@ local function poll(state: State)
 	end)
 end
 
+local function rich(parts: { Span | string }): Node
+	return ui.text(parts)
+end
+
 local function main_view(state: State): Node
 	local d = state.data
 	if not d then
 		if state.problem then
-			return ui.col({ ui.lines({ ui.text({ ui.span(state.problem, "warning") }) }) })
+			return ui.col({ ui.lines({ rich({ ui.span(state.problem, "warning") }) }) })
 		end
-		return ui.progress(nil, "Querying teamloom status…")
+		return ui.progress(nil, "Querying teamloom board view…")
 	end
 
 	local rows: { Node } = {}
@@ -101,9 +105,9 @@ local function main_view(state: State): Node
 
 	table.insert(
 		rows,
-		ui.text({
+		rich({
 			ui.span("teamloom ", "strong"),
-			ui.span("epoch=" .. tostring(d.leader_epoch or 1) .. "  ", "muted"),
+			ui.span("epoch=" .. tostring(d.leader_epoch or "?") .. "  ", "muted"),
 			ui.span("seats=" .. tostring(#teams) .. "  ", "strong"),
 			ui.span(
 				"a2a=" .. tostring(d.total_a2a_messages or 0) .. " (" .. tostring(d.unread_a2a_messages or 0) .. " unread)  ",
@@ -113,14 +117,22 @@ local function main_view(state: State): Node
 		})
 	)
 
-	table.insert(rows, ui.text({ ui.span("--- PR Gate-Loop Circuits ---", "muted") }))
+	if type(d.retro) == "table" and type(d.retro.overall) == "table" then
+		local w = d.retro.overall
+		table.insert(rows, rich({
+			ui.span("Merged " .. tostring(w.merged) .. "  ", "strong"),
+			ui.span("conforming " .. tostring(w.conforming) .. "  both reviews " .. tostring(w.four_eye_pass), "muted"),
+		}))
+	end
+
+	table.insert(rows, rich({ ui.span("--- PR Gate-Loop Circuits ---", "muted") }))
 	if #circuits == 0 then
-		table.insert(rows, ui.text({ ui.span("  No PR circuits tracked.", "dim") }))
+		table.insert(rows, rich({ ui.span("  No PR circuits tracked.", "dim") }))
 	else
 		for _, c in circuits do
 			table.insert(
 				rows,
-				ui.text({
+				rich({
 					ui.span("  PR #" .. tostring(c.pr_number) .. " ", "strong"),
 					ui.span(
 						"[" .. tostring(c.status) .. " obj=" .. tostring(c.objection_count) .. "/" .. tostring(c.max_objections) .. "] ",
@@ -135,11 +147,11 @@ local function main_view(state: State): Node
 		end
 	end
 
-	table.insert(rows, ui.text({ ui.span("--- Daemon Seats ---", "muted") }))
+	table.insert(rows, rich({ ui.span("--- Daemon Seats ---", "muted") }))
 	for _, t in teams do
 		table.insert(
 			rows,
-			ui.text({
+			rich({
 				ui.span("  [" .. tostring(t.role) .. "] ", "strong"),
 				ui.span(tostring(t.team_name) .. " ", "strong"),
 				ui.span("(" .. tostring(t.host) .. "/" .. tostring(t.client) .. ") ", "muted"),

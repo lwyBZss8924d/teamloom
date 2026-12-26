@@ -44,6 +44,33 @@ pub enum SeatError {
     EpochOverflow,
 }
 
+/// A pinned mutation is valid only in its exact leadership epoch, never a future epoch.
+pub fn check_mutation_epoch(
+    expected: u64,
+    current: u64,
+) -> (res: Result<(), SeatError>)
+    ensures
+        (expected == current) ==> res == Ok(()),
+        (expected != current) ==> res == Err(SeatError::StaleLeaderEpoch),
+{
+    if expected != current {
+        Err(SeatError::StaleLeaderEpoch)
+    } else {
+        Ok(())
+    }
+}
+
+/// Non-vacuity witness: a handoff invalidates the old pin and enables the new one.
+pub fn witness_mutation_epoch() -> (ok: bool)
+    ensures
+        ok,
+{
+    check_mutation_epoch(1, 1).is_ok()
+        && check_mutation_epoch(1, 2).is_err()
+        && check_mutation_epoch(2, 2).is_ok()
+        && check_mutation_epoch(3, 2).is_err()
+}
+
 /// Snapshot of a seat's role, runtime state, fencing epoch, and quota cooldown timestamp.
 #[derive(Structural, Copy, Clone, PartialEq, Eq, Debug)]
 pub struct SeatSnapshot {

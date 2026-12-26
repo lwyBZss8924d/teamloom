@@ -1,22 +1,27 @@
 //! ACID SQLite WAL persistence engine calling `teamloom-formal` on every state transition.
 
-use std::collections::BTreeMap;
+pub mod permit;
+mod review;
+pub mod wake;
+use std::collections::{BTreeMap, BTreeSet};
+pub mod schedule;
+
+use schedule::{Schedule, ScheduleView};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use teamloom_formal::a2a_guard::{
     evaluate_reply_settlement, is_visible_in_unread_inbox, resolve_idempotency, A2aMessageKind,
     EnvelopeTarget, IdempotencyOutcome, MessageStatus,
 };
 use teamloom_formal::circuit::{
-    check_request_merge_permit, init_circuit, step_abandon_circuit, step_judge_accept_residuals,
-    step_judge_grant_round, step_observe_merge, step_record_ci, step_record_review, step_sync_head,
-    ActorRole, CiState, CircuitState, CircuitStatus, GateVerdict, InitialCircuitInput,
-    MergeConformity,
+    init_circuit, step_abandon_circuit, step_judge_accept_residuals, step_judge_grant_round,
+    step_observe_merge, step_record_ci, step_record_review, step_sync_head, ActorRole, CiState,
+    CircuitState, CircuitStatus, GateVerdict, InitialCircuitInput, MergeConformity,
 };
 use teamloom_formal::durable::{
     step_deliver_signal, step_park_task, step_record_restart, DurableStatus, SignalDeliveryInput,
@@ -26,26 +31,27 @@ use teamloom_formal::journal::{
     lookup_replay_journal, validate_law_ratification, validate_teamwork_run_transition,
     JournalLookup, TeamworkRunState,
 };
+use teamloom_formal::kanban_cas::check_project_write;
+use teamloom_formal::repository;
 use teamloom_formal::seat_handoff::{
-    effective_seat_state, select_reviewer_route, step_role_handoff, validate_seat_upsert,
-    verify_seat_credential, ReviewerRoute, SeatSnapshot, SeatState,
+    check_mutation_epoch, effective_seat_state, select_reviewer_route, step_role_handoff,
+    validate_seat_upsert, verify_seat_credential, ReviewerRoute, SeatSnapshot, SeatState,
 };
 use teamloom_formal::symphony::{
-    check_lease_timeout, next_symphony_phase, step_accept_issue, step_invalidate_acceptance,
-    step_recover_uncertain, CapacityCeilings, OccupancySnapshot, ProjectMode, SymphonyPhase,
-    SymphonyStage,
+    amend_plan, check_lease_timeout, check_submission, independent_reviewer, next_symphony_phase,
+    register_plan, step_accept_issue, step_invalidate_acceptance, step_recover_uncertain,
+    CapacityCeilings, ProjectMode, SymphonyError, SymphonyPhase, SymphonyStage,
 };
 use teamloom_symphony::{
-    apply_kanban_mutation, compute_effective_phase, evaluate_dispatch, KanbanCard,
-    KanbanMutationResult, KanbanSprint, SymphonyPoolSpec, SymphonyWorkItem,
+    apply_kanban_mutation, KanbanCard, KanbanMutationResult, KanbanSprint, SymphonyPoolSpec,
+    SymphonyWorkItem,
 };
 use uuid::Uuid;
 
 use crate::error::TeamLoomError;
 use crate::guard::{
-    compute_verbatim_patch_id, detect_secret_pattern, nonzero_digest_u64, sha256_hex,
-    validate_english_a2a_text, validate_git_oid, validate_identifier, validate_shared_rel_path,
-    verify_sha256_match,
+    detect_secret_pattern, nonzero_digest_u64, sha256_hex, validate_english_a2a_text,
+    validate_git_oid, validate_identifier, validate_shared_rel_path, verify_sha256_match,
 };
 
 /// Current UTC epoch timestamp in milliseconds.
@@ -293,6 +299,17 @@ pub struct DurableTaskRecord {
     pub updated_ms: u64,
 }
 
+/// Persistent grouping of globally unique sprint scopes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KanbanProject {
+    /// Stable identifier used in the board URL.
+    pub project: String,
+    /// Archived projects reject content and membership changes.
+    pub frozen: bool,
+    /// Sprint scopes bound to this project.
+    pub scopes: BTreeSet<String>,
+}
+
 /// High-level system telemetry summary returned by `/api/status` and `/board`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SystemStatusSnapshot {
@@ -308,8 +325,14 @@ pub struct SystemStatusSnapshot {
     pub pr_circuits: Vec<PrCircuitRecord>,
     /// Kanban sprint summaries.
     pub kanban_sprints: Vec<KanbanSprint>,
+    /// Optional project groups. Existing unassigned sprints stay visible in the all-sprint view.
+    #[serde(default)]
+    pub kanban_projects: Vec<KanbanProject>,
     /// Symphony work items with derived effective phases.
     pub symphony_issues: Vec<(SymphonyWorkItem, String)>,
+    /// Matching capacity and dependency observations, without claiming work.
+    #[serde(default)]
+    pub schedule: ScheduleView,
     /// Bilaterally ratified constitutional laws (`C7`).
     #[serde(default)]
     pub laws: Vec<LawRecord>,
@@ -323,8 +346,14 @@ pub struct SystemStatusSnapshot {
 }
 
 /// Thread-safe SQLite WAL store and confined shared-artifact directory manager.
+#[derive(Clone)]
 pub struct TeamLoomStore {
-    conn: Mutex<Connection>,
+    conn: Arc<Mutex<Connection>>,
+    git_dir: Option<PathBuf>,
+    repository_token_digest: Option<String>,
+    repository_actor: &'static str,
+    expected_epoch: Option<u64>,
+    require_operator_epoch: bool,
     shared_dir: PathBuf,
 }
 
@@ -355,7 +384,12 @@ impl TeamLoomStore {
              PRAGMA busy_timeout = 5000;",
         )?;
         let store = Self {
-            conn: Mutex::new(conn),
+            conn: Arc::new(Mutex::new(conn)),
+            expected_epoch: None,
+            require_operator_epoch: false,
+            git_dir: None,
+            repository_token_digest: None,
+            repository_actor: "repository-sdk",
             shared_dir: shared_dir.to_path_buf(),
         };
         store.init_schema(operator_token)?;
@@ -368,11 +402,108 @@ impl TeamLoomStore {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
         let store = Self {
-            conn: Mutex::new(conn),
+            conn: Arc::new(Mutex::new(conn)),
+            expected_epoch: None,
+            require_operator_epoch: false,
+            git_dir: None,
+            repository_token_digest: None,
+            repository_actor: "repository-sdk",
             shared_dir: shared_dir.to_path_buf(),
         };
         store.init_schema(Some(operator_token))?;
         Ok(store)
+    }
+
+    /// Set a local, trusted bare repository as the source for every PR registration and sync.
+    pub fn with_git_dir(mut self, path: &Path) -> Result<Self, TeamLoomError> {
+        self.git_dir = Some(crate::repository::bare_dir(path)?);
+        Ok(self)
+    }
+
+    /// Configure a reporting-only credential. Existing seat and operator tokens cannot be reused.
+    pub fn with_repository_token(mut self, token: &str) -> Result<Self, TeamLoomError> {
+        let token = token.trim();
+        if token.is_empty()
+            || !matches!(
+                self.authenticate_token(token),
+                Err(TeamLoomError::Unauthorized(_))
+            )
+        {
+            return Err(TeamLoomError::InvalidInput(
+                "use a distinct, nonempty repository token".into(),
+            ));
+        }
+        self.repository_token_digest = Some(sha256_hex(token.as_bytes()));
+        Ok(self)
+    }
+
+    /// Test a reporting token without granting it normal API or operator access.
+    pub fn is_repository_token(&self, token: &str) -> bool {
+        self.repository_token_digest
+            .as_ref()
+            .is_some_and(|digest| *digest == sha256_hex(token.trim().as_bytes()))
+    }
+
+    /// Authorize a head, CI or repository outcome report and attribute its audit record.
+    pub fn repository_reporter(&self, token: &str) -> Result<Self, TeamLoomError> {
+        let adapter = self.is_repository_token(token);
+        let operator = !adapter && self.authenticate_token(token)?.is_operator;
+        if !repository::repository_authorized(
+            self.repository_token_digest.is_some(),
+            adapter,
+            operator,
+        ) {
+            return Err(TeamLoomError::Forbidden(
+                "repository reporter credential required".into(),
+            ));
+        }
+        Ok(Self {
+            repository_actor: if adapter {
+                "repository-adapter"
+            } else {
+                "operator"
+            },
+            ..self.clone()
+        })
+    }
+
+    /// Require an explicit epoch pin on HTTP operator mutations.
+    #[must_use]
+    pub fn require_operator_epoch(mut self, required: bool) -> Self {
+        self.require_operator_epoch = required;
+        self
+    }
+
+    /// Whether the HTTP operator must submit an epoch pin.
+    pub fn operator_epoch_required(&self) -> bool {
+        self.require_operator_epoch
+    }
+
+    /// Scope a handle to one request. The connection is shared; the pin never leaks to other callers.
+    #[must_use]
+    pub fn with_expected_epoch(&self, expected: u64) -> Self {
+        Self {
+            expected_epoch: Some(expected),
+            ..self.clone()
+        }
+    }
+
+    fn transaction<'a>(&self, conn: &'a Connection) -> Result<Transaction<'a>, TeamLoomError> {
+        let Some(expected) = self.expected_epoch else {
+            return Ok(conn.unchecked_transaction()?);
+        };
+        // Reserve the write before reading the epoch, including against other WAL connections.
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        check_mutation_epoch(expected, Self::leader_epoch(&tx)?)
+            .map_err(TeamLoomError::SeatViolation)?;
+        Ok(tx)
+    }
+
+    fn leader_epoch(conn: &Connection) -> Result<u64, TeamLoomError> {
+        let epoch: i64 = conn.query_row("SELECT leader_epoch FROM meta WHERE id = 1", [], |r| {
+            r.get(0)
+        })?;
+        u64::try_from(epoch).map_err(|_| TeamLoomError::Storage("negative leader epoch".into()))
     }
 
     fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, TeamLoomError> {
@@ -432,6 +563,25 @@ impl TeamLoomStore {
                 acked_ms INTEGER,
                 UNIQUE(from_team, idempotency_key)
             );
+            CREATE TABLE IF NOT EXISTS merge_permit (
+                slot INTEGER PRIMARY KEY CHECK(slot = 1), pr INTEGER NOT NULL, head TEXT NOT NULL,
+                base TEXT NOT NULL, patch TEXT NOT NULL, attempt TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS pending_wakes ON a2a_messages(target_kind, target_value, seq)
+                WHERE wake_pending = 1 AND durably_settled = 0;
+            CREATE TABLE IF NOT EXISTS wake_claims (
+                msg_id TEXT NOT NULL REFERENCES a2a_messages(msg_id),
+                team_name TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                PRIMARY KEY(msg_id, team_name, session_id)
+            );
+            CREATE TABLE IF NOT EXISTS stream_retries (
+                team_name TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                attempts INTEGER NOT NULL,
+                latched INTEGER NOT NULL,
+                PRIMARY KEY(team_name, session_id)
+            );
             CREATE TABLE IF NOT EXISTS pr_circuits (
                 pr_number INTEGER PRIMARY KEY,
                 owner_team_num INTEGER NOT NULL,
@@ -462,6 +612,35 @@ impl TeamLoomStore {
                 merge_commit_id TEXT,
                 merge_conformity TEXT,
                 updated_ms INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS pr_review_reports (
+                seq INTEGER PRIMARY KEY,
+                report_sha256 TEXT UNIQUE,
+                pr_number INTEGER NOT NULL,
+                patch_hash TEXT NOT NULL,
+                is_delivery INTEGER NOT NULL,
+                reviewer_team TEXT NOT NULL,
+                verdict TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS reviews_by_patch
+                ON pr_review_reports(pr_number, patch_hash, is_delivery, seq);
+            -- Carry forward pre-ledger objections without inventing a report or an approval.
+            INSERT INTO pr_review_reports(pr_number, patch_hash, is_delivery, reviewer_team, verdict)
+                SELECT p.pr_number, p.patch_hash, gate,
+                       CASE gate WHEN 0 THEN p.verifier_team ELSE p.delivery_team END, 'hold'
+                FROM pr_circuits p CROSS JOIN (SELECT 0 AS gate UNION ALL SELECT 1)
+                WHERE (CASE gate WHEN 0 THEN p.verifier_verdict ELSE p.delivery_verdict END)='hold'
+                  AND NOT EXISTS (SELECT 1 FROM pr_review_reports r
+                      WHERE r.pr_number=p.pr_number AND r.patch_hash=p.patch_hash
+                      AND r.is_delivery=gate);
+            CREATE TABLE IF NOT EXISTS pr_repository_heads (
+                pr_number INTEGER PRIMARY KEY REFERENCES pr_circuits(pr_number),
+                head_sha TEXT NOT NULL, base_sha TEXT NOT NULL, patch_hash TEXT NOT NULL,
+                source TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS pr_review_assignments (
+                pr_number INTEGER PRIMARY KEY REFERENCES pr_circuits(pr_number),
+                verifier_team_num INTEGER NOT NULL, delivery_team_num INTEGER NOT NULL
             );
             CREATE TABLE IF NOT EXISTS harness_laws (
                 law_id TEXT PRIMARY KEY,
@@ -516,6 +695,14 @@ impl TeamLoomStore {
                 sprint_json TEXT NOT NULL,
                 updated_ms INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS kanban_projects (
+                project_id TEXT PRIMARY KEY,
+                frozen INTEGER NOT NULL CHECK (frozen IN (0, 1))
+            );
+            CREATE TABLE IF NOT EXISTS kanban_project_scopes (
+                scope TEXT PRIMARY KEY REFERENCES kanban_sprints(scope),
+                project_id TEXT NOT NULL REFERENCES kanban_projects(project_id)
+            );
             CREATE TABLE IF NOT EXISTS symphony_pools (
                 pool_num INTEGER PRIMARY KEY,
                 pool_id TEXT NOT NULL UNIQUE,
@@ -552,7 +739,8 @@ impl TeamLoomStore {
                 created_ms INTEGER NOT NULL,
                 prev_hash TEXT NOT NULL DEFAULT '',
                 event_hash TEXT NOT NULL DEFAULT ''
-            );",
+            );
+            CREATE INDEX IF NOT EXISTS audit_by_subject ON audit_events(category, subject);",
         )?;
         let _ = conn.execute(
             "ALTER TABLE audit_events ADD COLUMN prev_hash TEXT NOT NULL DEFAULT ''",
@@ -775,13 +963,9 @@ impl TeamLoomStore {
             parse_optional_quota_timestamp(quota_until_iso_or_ms);
 
         let conn = self.lock_conn()?;
-        let tx = conn.unchecked_transaction()?;
+        let tx = self.transaction(&conn)?;
 
-        let leader_epoch: u64 =
-            tx.query_row("SELECT leader_epoch FROM meta WHERE id = 1", [], |r| {
-                let v: i64 = r.get(0)?;
-                Ok(u64::try_from(v).unwrap_or(1))
-            })?;
+        let leader_epoch = Self::leader_epoch(&tx)?;
 
         let existing_row: Option<(u32, u64, Option<i64>, i32, String)> = tx
             .query_row(
@@ -831,6 +1015,11 @@ impl TeamLoomStore {
         )
         .map_err(TeamLoomError::SeatViolation)?;
 
+        if seat_token.is_some_and(|token| self.is_repository_token(token)) {
+            return Err(TeamLoomError::Conflict(
+                "the repository credential cannot identify a seat".into(),
+            ));
+        }
         let token_hash = seat_token
             .filter(|s| !s.is_empty())
             .map(|s| sha256_hex(s.as_bytes()));
@@ -952,13 +1141,9 @@ impl TeamLoomStore {
         now_ms: u64,
     ) -> Result<u64, TeamLoomError> {
         let conn = self.lock_conn()?;
-        let tx = conn.unchecked_transaction()?;
+        let tx = self.transaction(&conn)?;
 
-        let leader_epoch: u64 =
-            tx.query_row("SELECT leader_epoch FROM meta WHERE id = 1", [], |r| {
-                let v: i64 = r.get(0)?;
-                Ok(u64::try_from(v).unwrap_or(1))
-            })?;
+        let leader_epoch = Self::leader_epoch(&tx)?;
 
         let from_snap = Self::load_seat_snapshot_tx(&tx, from_team)?;
         let to_snap = Self::load_seat_snapshot_tx(&tx, to_team)?;
@@ -1016,7 +1201,11 @@ impl TeamLoomStore {
         Self::append_audit_tx(
             &tx,
             "seat",
-            initiator_team.unwrap_or("operator"),
+            if initiator_is_operator {
+                "operator"
+            } else {
+                initiator_team.unwrap_or_default()
+            },
             to_team,
             serde_json::json!({
                 "action": "handoff_pm_role",
@@ -1060,6 +1249,8 @@ impl TeamLoomStore {
         }
         let full_path = self.shared_dir.join(rel_path);
         let digest_hex = sha256_hex(content);
+        let conn = self.lock_conn()?;
+        let tx = self.transaction(&conn)?;
         if full_path.exists() {
             let existing = fs::read(&full_path)?;
             if !verify_sha256_match(&digest_hex, &existing) {
@@ -1081,6 +1272,7 @@ impl TeamLoomStore {
         let tmp_path = full_path.with_extension(format!("tmp.{}", Uuid::new_v4()));
         fs::write(&tmp_path, content)?;
         fs::rename(&tmp_path, &full_path)?;
+        tx.commit()?;
         Ok(AttachmentRef {
             name: rel_path.to_string(),
             schema: "application/octet-stream".to_string(),
@@ -1187,7 +1379,7 @@ impl TeamLoomStore {
         let payload_hash_u64 = nonzero_digest_u64(&canonical_bytes);
 
         let conn = self.lock_conn()?;
-        let tx = conn.unchecked_transaction()?;
+        let tx = self.transaction(&conn)?;
 
         let sender_snap = Self::load_seat_snapshot_tx(&tx, &req.from_team)?;
         if target_kind == "team" {
@@ -1320,7 +1512,7 @@ impl TeamLoomStore {
     ) -> Result<Vec<A2aMessageRecord>, TeamLoomError> {
         validate_identifier("team_name", team_name)?;
         let conn = self.lock_conn()?;
-        let tx = conn.unchecked_transaction()?;
+        let tx = self.transaction(&conn)?;
         let snap = Self::load_seat_snapshot_tx(&tx, team_name)?;
         let active_role_str = if matches!(snap.role, ActorRole::PmHeader | ActorRole::PmPair)
             && Self::is_active_role_holder_tx(&tx, snap.team_id, snap.role, now_ms)?
@@ -1388,7 +1580,7 @@ impl TeamLoomStore {
         validate_identifier("msg_id", msg_id)?;
         validate_identifier("actor_team", actor_team)?;
         let conn = self.lock_conn()?;
-        let tx = conn.unchecked_transaction()?;
+        let tx = self.transaction(&conn)?;
         let msg = Self::load_a2a_by_id_tx(&tx, msg_id)?;
         let actor_snap = Self::load_seat_snapshot_tx(&tx, actor_team)?;
         let target = Self::resolve_envelope_target_tx(&tx, &msg)?;
@@ -1432,11 +1624,13 @@ impl TeamLoomStore {
             return Ok(());
         }
         let conn = self.lock_conn()?;
-        conn.execute(
+        let tx = self.transaction(&conn)?;
+        tx.execute(
             "UPDATE a2a_messages SET wake_pending = 0, status = CASE WHEN status = 'queued' THEN 'delivered' ELSE status END
              WHERE msg_id = ?1",
             params![msg_id],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -1461,6 +1655,41 @@ impl TeamLoomStore {
         max_judge_grants: u32,
         now_ms: u64,
     ) -> Result<PrCircuitRecord, TeamLoomError> {
+        self.register_pr_with_reviewers(
+            pr_number,
+            caller_team,
+            caller_is_operator,
+            owner_team,
+            head_sha,
+            base_sha,
+            diff_bytes,
+            initial_objections,
+            default_max_objections,
+            requested_max_objections,
+            max_judge_grants,
+            now_ms,
+            None,
+        )
+    }
+
+    /// Register a proposed change, optionally pinning both independent reviewers before first sync.
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_pr_with_reviewers(
+        &self,
+        pr_number: u32,
+        caller_team: Option<&str>,
+        caller_is_operator: bool,
+        owner_team: &str,
+        head_sha: &str,
+        base_sha: &str,
+        diff_bytes: &[u8],
+        initial_objections: u32,
+        default_max_objections: u32,
+        requested_max_objections: Option<u32>,
+        max_judge_grants: u32,
+        now_ms: u64,
+        reviewers: Option<(&str, &str)>,
+    ) -> Result<PrCircuitRecord, TeamLoomError> {
         if pr_number == 0 {
             return Err(TeamLoomError::InvalidInput(
                 "pr_number must be >= 1".to_string(),
@@ -1468,12 +1697,17 @@ impl TeamLoomStore {
         }
         validate_git_oid("head_sha", head_sha)?;
         validate_git_oid("base_sha", base_sha)?;
-        let (patch_hash, patch_id) = compute_verbatim_patch_id(diff_bytes)?;
+        let (patch_hash, patch_id) = crate::repository::patch_identity(
+            self.git_dir.as_deref(),
+            base_sha,
+            head_sha,
+            diff_bytes,
+        )?;
         let head_id = nonzero_digest_u64(head_sha.as_bytes());
         let base_id = nonzero_digest_u64(base_sha.as_bytes());
 
         let conn = self.lock_conn()?;
-        let tx = conn.unchecked_transaction()?;
+        let tx = self.transaction(&conn)?;
 
         let exists: Option<u32> = tx
             .query_row(
@@ -1492,6 +1726,31 @@ impl TeamLoomStore {
         let active_header = Self::active_role_holder_tx(&tx, "pm-header", now_ms)?.unwrap_or(0);
         let (caller_num, caller_role) =
             Self::resolve_actor_tx(&tx, caller_team, caller_is_operator)?;
+
+        if !repository::can_register(
+            caller_role,
+            caller_num,
+            active_header,
+            owner_snap.team_id,
+            owner_snap.role,
+        ) {
+            return Err(TeamLoomError::Forbidden(
+                "only the active header or operator can register a change for a distinct builder"
+                    .into(),
+            ));
+        }
+        let assigned = if let Some((ver, del)) = reviewers {
+            let v = Self::load_seat_snapshot_tx(&tx, ver)?;
+            let d = Self::load_seat_snapshot_tx(&tx, del)?;
+            if !repository::roles_current(v.role, d.role) {
+                return Err(TeamLoomError::Forbidden(
+                    "expected distinct verifier and delivery reviewer seats".into(),
+                ));
+            }
+            Some((v.team_id, d.team_id))
+        } else {
+            None
+        };
 
         let outcome = init_circuit(InitialCircuitInput {
             caller_team: caller_num,
@@ -1527,13 +1786,27 @@ impl TeamLoomStore {
             outcome.state,
             now_ms,
         )?;
+        if let Some((ver, del)) = assigned {
+            tx.execute(
+                "INSERT INTO pr_review_assignments VALUES (?1, ?2, ?3)",
+                params![pr_number, ver, del],
+            )?;
+        }
         Self::append_audit_tx(
             &tx,
             "circuit",
-            caller_team.unwrap_or("operator"),
+            if caller_is_operator {
+                "operator"
+            } else {
+                caller_team.unwrap_or_default()
+            },
             &pr_number.to_string(),
             serde_json::json!({
                 "action": "register_pr_circuit",
+                "owner": owner_team,
+                "reviewers": reviewers,
+                "repository_synced": false,
+                "repository_derived": self.git_dir.is_some(),
                 "head_sha": head_sha,
                 "patch_hash": patch_hash,
                 "status": format_circuit_status(outcome.state.status),
@@ -1552,6 +1825,44 @@ impl TeamLoomStore {
         Ok(rec)
     }
 
+    fn repository_observed(conn: &Connection, pr_number: u32) -> Result<bool, TeamLoomError> {
+        let matched = conn.query_row(
+            "SELECT c.head_sha = r.head_sha, c.base_sha = r.base_sha, c.patch_hash = r.patch_hash
+             FROM pr_circuits c JOIN pr_repository_heads r USING (pr_number)
+             WHERE pr_number = ?1",
+            params![pr_number], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))
+        ).optional()?;
+        Ok(matched.is_some_and(|(h, b, p)| repository::evidence_current(h, b, p)))
+    }
+
+    fn check_pr_evidence_tx(conn: &Connection, pr_number: u32) -> Result<(), TeamLoomError> {
+        if !Self::repository_observed(conn, pr_number)? {
+            return Err(TeamLoomError::Conflict(
+                "awaiting explicit repository sync-head".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_review_roles_tx(
+        conn: &Connection,
+        record: &PrCircuitRecord,
+    ) -> Result<(), TeamLoomError> {
+        let (Some(ver), Some(del)) = (&record.verifier_team, &record.delivery_team) else {
+            return Err(TeamLoomError::Forbidden(
+                "both review roles are required".into(),
+            ));
+        };
+        let v = Self::load_seat_snapshot_tx(conn, ver)?;
+        let d = Self::load_seat_snapshot_tx(conn, del)?;
+        if !repository::roles_current(v.role, d.role) {
+            return Err(TeamLoomError::Forbidden(
+                "review roles changed after approval".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Synchronize observed PR head, target base, and `git patch-id --verbatim` diff (`C2a`, `C4`, `N8`, `I3`).
     pub fn sync_pr_head(
         &self,
@@ -1563,26 +1874,46 @@ impl TeamLoomStore {
     ) -> Result<PrCircuitRecord, TeamLoomError> {
         validate_git_oid("new_head_sha", new_head_sha)?;
         validate_git_oid("new_base_sha", new_base_sha)?;
-        let (new_patch_hash, new_patch_id) = compute_verbatim_patch_id(diff_bytes)?;
+        let (new_patch_hash, new_patch_id) = crate::repository::patch_identity(
+            self.git_dir.as_deref(),
+            new_base_sha,
+            new_head_sha,
+            diff_bytes,
+        )?;
         let new_head_id = nonzero_digest_u64(new_head_sha.as_bytes());
         let new_base_id = nonzero_digest_u64(new_base_sha.as_bytes());
 
         let conn = self.lock_conn()?;
-        let tx = conn.unchecked_transaction()?;
+        let tx = self.transaction(&conn)?;
         let loaded = Self::load_circuit_full_tx(&tx, pr_number)?;
 
-        let outcome = step_sync_head(loaded.formal, new_head_id, new_base_id, new_patch_id)
+        // Historical databases have no attested head. Never reuse their unsigned approvals.
+        let attested = Self::repository_observed(&tx, pr_number)?;
+        let prior = if attested {
+            loaded.formal
+        } else {
+            repository::first_sync(loaded.formal)
+        };
+        let mut outcome = step_sync_head(prior, new_head_id, new_base_id, new_patch_id)
             .map_err(TeamLoomError::CircuitViolation)?;
 
-        let ver_name = if outcome.state.verifier_team.is_some() {
-            loaded.record.verifier_team.as_deref()
+        let (ver_name, del_name) = if attested && new_patch_hash != loaded.record.patch_hash {
+            let (ver, ver_name) = review::latest(&tx, pr_number, &new_patch_hash, false)?;
+            let (del, del_name) = review::latest(&tx, pr_number, &new_patch_hash, true)?;
+            outcome.state = teamloom_formal::review::restore_patch_reviews(outcome.state, ver, del)
+                .map_err(TeamLoomError::CircuitViolation)?;
+            (ver_name, del_name)
         } else {
-            None
-        };
-        let del_name = if outcome.state.delivery_team.is_some() {
-            loaded.record.delivery_team.as_deref()
-        } else {
-            None
+            (
+                loaded
+                    .record
+                    .verifier_team
+                    .filter(|_| outcome.state.verifier_team.is_some()),
+                loaded
+                    .record
+                    .delivery_team
+                    .filter(|_| outcome.state.delivery_team.is_some()),
+            )
         };
 
         Self::save_circuit_tx(
@@ -1592,24 +1923,36 @@ impl TeamLoomStore {
             new_head_sha,
             new_base_sha,
             &new_patch_hash,
-            ver_name,
-            del_name,
-            loaded.record.residual_accepted_patch_hash.as_deref(),
+            ver_name.as_deref(),
+            del_name.as_deref(),
+            loaded
+                .record
+                .residual_accepted_patch_hash
+                .as_deref()
+                .filter(|_| attested),
             loaded.record.merge_commit_sha.as_deref(),
             outcome.state,
             now_ms,
         )?;
+        tx.execute(
+            "INSERT INTO pr_repository_heads (pr_number, head_sha, base_sha, patch_hash, source)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(pr_number) DO UPDATE SET head_sha=excluded.head_sha, base_sha=excluded.base_sha,
+                 patch_hash=excluded.patch_hash, source=excluded.source",
+            params![pr_number,new_head_sha,new_base_sha,new_patch_hash,self.repository_actor],
+        )?;
         Self::append_audit_tx(
             &tx,
             "circuit",
-            "repo-sync",
+            self.repository_actor,
             &pr_number.to_string(),
             serde_json::json!({
                 "action": "sync_pr_head",
+                "repository_derived": self.git_dir.is_some(),
                 "new_head_sha": new_head_sha,
                 "new_base_sha": new_base_sha,
                 "new_patch_hash": new_patch_hash,
-                "patch_preserved": new_patch_id == loaded.formal.patch_id,
+                "patch_preserved": attested.then_some(new_patch_hash == loaded.record.patch_hash),
             }),
             now_ms,
         )?;
@@ -1626,13 +1969,26 @@ impl TeamLoomStore {
         ci_state_str: &str,
         now_ms: u64,
     ) -> Result<PrCircuitRecord, TeamLoomError> {
+        self.record_pr_ci_with_check(pr_number, target_head_sha, ci_state_str, now_ms)
+            .map(|(record, _)| record)
+    }
+
+    /// Return a repository check from the same transaction, without issuing a merge permit.
+    pub fn record_pr_ci_with_check(
+        &self,
+        pr_number: u32,
+        target_head_sha: &str,
+        ci_state_str: &str,
+        now_ms: u64,
+    ) -> Result<(PrCircuitRecord, &'static str), TeamLoomError> {
         validate_git_oid("target_head_sha", target_head_sha)?;
         let ci = parse_ci_state(ci_state_str)?;
         let target_head_id = nonzero_digest_u64(target_head_sha.as_bytes());
 
         let conn = self.lock_conn()?;
-        let tx = conn.unchecked_transaction()?;
+        let tx = self.transaction(&conn)?;
         let loaded = Self::load_circuit_full_tx(&tx, pr_number)?;
+        Self::check_pr_evidence_tx(&tx, pr_number)?;
         if target_head_sha != loaded.record.head_sha {
             return Err(TeamLoomError::CircuitViolation(
                 teamloom_formal::circuit::CircuitError::StaleCommitTarget,
@@ -1659,18 +2015,43 @@ impl TeamLoomStore {
         Self::append_audit_tx(
             &tx,
             "circuit",
-            "ci",
+            self.repository_actor,
             &pr_number.to_string(),
             serde_json::json!({
                 "action": "record_pr_ci",
                 "target_head_sha": target_head_sha,
+                "patch_hash": loaded.record.patch_hash,
                 "ci_state": format_ci_state(ci),
             }),
             now_ms,
         )?;
         let rec = Self::load_circuit_record_tx(&tx, pr_number)?;
+        let check = if repository::publication_fails(
+            outcome.state.status == CircuitStatus::TrippedGateLoop,
+            outcome.state.verifier_verdict == GateVerdict::Hold,
+            rec.residual_accepted_patch_hash.as_ref() == Some(&rec.patch_hash),
+            outcome.state.delivery_verdict == GateVerdict::Hold,
+        ) {
+            "failure"
+        } else if let Some(header) = Self::active_role_holder_tx(&tx, "pm-header", now_ms)? {
+            if teamloom_formal::circuit::check_request_merge_permit(
+                outcome.state,
+                header,
+                ActorRole::PmHeader,
+                header,
+            )
+            .is_ok()
+                && Self::check_review_roles_tx(&tx, &rec).is_ok()
+            {
+                "success"
+            } else {
+                "pending"
+            }
+        } else {
+            "pending"
+        };
         tx.commit()?;
-        Ok(rec)
+        Ok((rec, check))
     }
 
     /// Record an independent verifier or delivery review verdict bound to `target_patch_hash`
@@ -1687,14 +2068,44 @@ impl TeamLoomStore {
         verdict_str: &str,
         now_ms: u64,
     ) -> Result<PrCircuitRecord, TeamLoomError> {
+        self.record_pr_review_with_report(
+            pr_number,
+            is_delivery_gate,
+            reviewer_team,
+            target_patch_hash,
+            verdict_str,
+            None,
+            now_ms,
+        )
+    }
+
+    /// Bind a full report digest to this exact review. Replays return current state with no writes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_pr_review_with_report(
+        &self,
+        pr_number: u32,
+        is_delivery_gate: bool,
+        reviewer_team: &str,
+        target_patch_hash: &str,
+        verdict_str: &str,
+        report: Option<&str>,
+        now_ms: u64,
+    ) -> Result<PrCircuitRecord, TeamLoomError> {
         validate_identifier("reviewer_team", reviewer_team)?;
         validate_git_oid("target_patch_hash", target_patch_hash)?;
         let verdict = parse_gate_verdict(verdict_str)?;
+        if report.is_some_and(|id| id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit())) {
+            return Err(TeamLoomError::InvalidInput(
+                "expected a SHA-256 report digest".into(),
+            ));
+        }
+        let report = report.map(str::to_ascii_lowercase);
         let target_patch_id = nonzero_digest_u64(target_patch_hash.as_bytes());
 
         let conn = self.lock_conn()?;
-        let tx = conn.unchecked_transaction()?;
+        let tx = self.transaction(&conn)?;
         let loaded = Self::load_circuit_full_tx(&tx, pr_number)?;
+        Self::check_pr_evidence_tx(&tx, pr_number)?;
         if target_patch_hash != loaded.record.patch_hash {
             return Err(TeamLoomError::CircuitViolation(
                 teamloom_formal::circuit::CircuitError::StalePatchTarget,
@@ -1702,15 +2113,37 @@ impl TeamLoomStore {
         }
 
         let reviewer_snap = Self::load_seat_snapshot_tx(&tx, reviewer_team)?;
-        if !is_delivery_gate && reviewer_snap.role != ActorRole::PrVerifier {
-            return Err(TeamLoomError::Forbidden(format!(
-                "seat '{reviewer_team}' must hold role 'pr-verifier' to record verifier verdict"
-            )));
+        let assigned = tx.query_row("SELECT verifier_team_num,delivery_team_num FROM pr_review_assignments WHERE pr_number=?1",
+            params![pr_number], |r| if is_delivery_gate {r.get(1)} else {r.get(0)}).optional()?;
+        let previous = if is_delivery_gate {
+            loaded.formal.delivery_team
+        } else {
+            loaded.formal.verifier_team
+        };
+        if !repository::may_review(
+            reviewer_snap.role,
+            is_delivery_gate,
+            previous == Some(reviewer_snap.team_id),
+            verdict,
+            assigned,
+            reviewer_snap.team_id,
+        ) {
+            return Err(TeamLoomError::Forbidden(
+                "the assigned review seat must sign its own gate".into(),
+            ));
         }
-        if is_delivery_gate && reviewer_snap.role != ActorRole::DeliveryReviewer {
-            return Err(TeamLoomError::Forbidden(format!(
-                "seat '{reviewer_team}' must hold role 'delivery-reviewer' to record delivery verdict"
-            )));
+        if !review::record(
+            &tx,
+            pr_number,
+            target_patch_hash,
+            is_delivery_gate,
+            reviewer_team,
+            verdict,
+            report.as_deref(),
+            loaded.formal,
+            reviewer_snap.team_id,
+        )? {
+            return Ok(loaded.record);
         }
         let active_header = Self::active_role_holder_tx(&tx, "pm-header", now_ms)?.unwrap_or(0);
         let was_tripped = loaded.formal.status == CircuitStatus::TrippedGateLoop;
@@ -1771,6 +2204,11 @@ impl TeamLoomStore {
             &pr_number.to_string(),
             serde_json::json!({
                 "action": "record_pr_review",
+                "report": report,
+                "target_patch_hash": target_patch_hash,
+                "head_sha": loaded.record.head_sha,
+                "patch_hash": loaded.record.patch_hash,
+                "authenticated_role": format_actor_role(reviewer_snap.role),
                 "gate": if is_delivery_gate { "delivery" } else { "verifier" },
                 "verdict": format_gate_verdict(verdict),
                 "objection_count": outcome.state.objection_count,
@@ -1805,7 +2243,7 @@ impl TeamLoomStore {
             validate_english_a2a_text("rationale_en", rationale_en, true)?;
         }
         let conn = self.lock_conn()?;
-        let tx = conn.unchecked_transaction()?;
+        let tx = self.transaction(&conn)?;
         let loaded = Self::load_circuit_full_tx(&tx, pr_number)?;
         let active_header = Self::active_role_holder_tx(&tx, "pm-header", now_ms)?.unwrap_or(0);
         let (caller_num, caller_role) =
@@ -1837,7 +2275,11 @@ impl TeamLoomStore {
         Self::append_audit_tx(
             &tx,
             "circuit",
-            caller_team.unwrap_or("operator"),
+            if caller_is_operator {
+                "operator"
+            } else {
+                caller_team.unwrap_or_default()
+            },
             &pr_number.to_string(),
             serde_json::json!({
                 "action": "judge_grant_next_round",
@@ -1870,7 +2312,7 @@ impl TeamLoomStore {
         let target_patch_id = nonzero_digest_u64(target_patch_hash.as_bytes());
 
         let conn = self.lock_conn()?;
-        let tx = conn.unchecked_transaction()?;
+        let tx = self.transaction(&conn)?;
         let loaded = Self::load_circuit_full_tx(&tx, pr_number)?;
         if target_patch_hash != loaded.record.patch_hash {
             return Err(TeamLoomError::CircuitViolation(
@@ -1891,6 +2333,9 @@ impl TeamLoomStore {
         )
         .map_err(TeamLoomError::CircuitViolation)?;
 
+        if loaded.formal == outcome.state {
+            return Ok(loaded.record);
+        }
         Self::save_circuit_tx(
             &tx,
             pr_number,
@@ -1908,7 +2353,11 @@ impl TeamLoomStore {
         Self::append_audit_tx(
             &tx,
             "circuit",
-            caller_team.unwrap_or("operator"),
+            if caller_is_operator {
+                "operator"
+            } else {
+                caller_team.unwrap_or_default()
+            },
             &pr_number.to_string(),
             serde_json::json!({
                 "action": "judge_accept_residuals",
@@ -1920,41 +2369,6 @@ impl TeamLoomStore {
         let rec = Self::load_circuit_record_tx(&tx, pr_number)?;
         tx.commit()?;
         Ok(rec)
-    }
-
-    /// Check gated merge permission (`C6a`, `C8`, `T4`, `T5`), re-verifying four-eye independence
-    /// against the current `requester_team` at merge time!
-    pub fn request_merge_permit(
-        &self,
-        pr_number: u32,
-        requester_team: Option<&str>,
-        requester_is_operator: bool,
-        now_ms: u64,
-    ) -> Result<PrCircuitRecord, TeamLoomError> {
-        let conn = self.lock_conn()?;
-        let tx = conn.unchecked_transaction()?;
-        let loaded = Self::load_circuit_full_tx(&tx, pr_number)?;
-        let active_header = Self::active_role_holder_tx(&tx, "pm-header", now_ms)?.unwrap_or(0);
-        let (req_num, req_role) =
-            Self::resolve_actor_tx(&tx, requester_team, requester_is_operator)?;
-
-        check_request_merge_permit(loaded.formal, req_num, req_role, active_header)
-            .map_err(TeamLoomError::CircuitViolation)?;
-
-        Self::append_audit_tx(
-            &tx,
-            "circuit",
-            requester_team.unwrap_or("operator"),
-            &pr_number.to_string(),
-            serde_json::json!({
-                "action": "request_merge_permit",
-                "head_sha": loaded.record.head_sha,
-                "patch_hash": loaded.record.patch_hash,
-            }),
-            now_ms,
-        )?;
-        tx.commit()?;
-        Ok(loaded.record)
     }
 
     /// Always record an observed repository merge commit (`C6a`, `T11`), tagging `conforming` vs `out_of_band`.
@@ -1971,7 +2385,7 @@ impl TeamLoomStore {
         let merge_commit_id = nonzero_digest_u64(merge_commit_sha.as_bytes());
 
         let conn = self.lock_conn()?;
-        let tx = conn.unchecked_transaction()?;
+        let tx = self.transaction(&conn)?;
         let loaded = Self::load_circuit_full_tx(&tx, pr_number)?;
         let active_header = Self::active_role_holder_tx(&tx, "pm-header", now_ms)?.unwrap_or(0);
 
@@ -1984,7 +2398,7 @@ impl TeamLoomStore {
             merged_head_id
         };
 
-        let outcome = step_observe_merge(
+        let mut outcome = step_observe_merge(
             loaded.formal,
             effective_merged_id,
             merge_commit_id,
@@ -1992,6 +2406,14 @@ impl TeamLoomStore {
         )
         .map_err(TeamLoomError::CircuitViolation)?;
 
+        outcome.state.merge_conformity = Some(permit::settle(
+            &tx,
+            &loaded.record,
+            merged_head_sha,
+            outcome.state.merge_conformity == Some(MergeConformity::Conforming)
+                && Self::check_pr_evidence_tx(&tx, pr_number).is_ok()
+                && Self::check_review_roles_tx(&tx, &loaded.record).is_ok(),
+        )?);
         Self::save_circuit_tx(
             &tx,
             pr_number,
@@ -2009,7 +2431,7 @@ impl TeamLoomStore {
         Self::append_audit_tx(
             &tx,
             "circuit",
-            "repo-sync",
+            self.repository_actor,
             &pr_number.to_string(),
             serde_json::json!({
                 "action": "observe_pr_merge",
@@ -2038,7 +2460,8 @@ impl TeamLoomStore {
             validate_english_a2a_text("rationale_en", rationale_en, true)?;
         }
         let conn = self.lock_conn()?;
-        let tx = conn.unchecked_transaction()?;
+        let tx = self.transaction(&conn)?;
+        permit::check_abandon(&tx, pr_number)?;
         let loaded = Self::load_circuit_full_tx(&tx, pr_number)?;
         let active_header = Self::active_role_holder_tx(&tx, "pm-header", now_ms)?.unwrap_or(0);
         let (caller_num, caller_role) =
@@ -2070,7 +2493,11 @@ impl TeamLoomStore {
         Self::append_audit_tx(
             &tx,
             "circuit",
-            caller_team.unwrap_or("operator"),
+            if caller_is_operator {
+                "operator"
+            } else {
+                caller_team.unwrap_or_default()
+            },
             &pr_number.to_string(),
             serde_json::json!({
                 "action": "abandon_pr_circuit",
@@ -2119,7 +2546,7 @@ impl TeamLoomStore {
         validate_english_a2a_text("body_en", body_en, true)?;
 
         let conn = self.lock_conn()?;
-        let tx = conn.unchecked_transaction()?;
+        let tx = self.transaction(&conn)?;
         let h_snap = Self::load_seat_snapshot_tx(&tx, header_team)?;
         let p_snap = Self::load_seat_snapshot_tx(&tx, pair_team)?;
         let h_ok = h_snap.role == ActorRole::PmHeader
@@ -2225,7 +2652,8 @@ impl TeamLoomStore {
                 .as_bytes(),
         );
         {
-            let conn = self.lock_conn()?;
+            let lock = self.lock_conn()?;
+            let conn = self.transaction(&lock)?;
             let snap = Self::load_seat_snapshot_tx(&conn, caller_team)?;
             let expected_role = parse_actor_role(seat_role)?;
             if snap.role != expected_role
@@ -2264,6 +2692,7 @@ impl TeamLoomStore {
                     |r| r.get(0),
                 )
                 .optional()?;
+            conn.commit()?;
             if peer_sha.as_deref() != Some(payload_sha.as_str()) {
                 return Ok((false, None));
             }
@@ -2321,16 +2750,21 @@ impl TeamLoomStore {
         let next_state = parse_teamwork_run_state(next_state_str)?;
 
         let conn = self.lock_conn()?;
-        let tx = conn.unchecked_transaction()?;
-        let prior_raw: Option<String> = tx
+        let tx = self.transaction(&conn)?;
+        Self::require_scope_writable_tx(&tx, scope)?;
+        let prior_raw: Option<(String, String)> = tx
             .query_row(
-                "SELECT state FROM teamwork_runs WHERE run_id = ?1",
+                "SELECT scope, state FROM teamwork_runs WHERE run_id = ?1",
                 params![run_id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
         let prior_state = match prior_raw {
-            Some(s) => Some(parse_teamwork_run_state(&s)?),
+            Some((prior_scope, state)) => {
+                check_project_write(false, prior_scope != scope)
+                    .map_err(TeamLoomError::KanbanViolation)?;
+                Some(parse_teamwork_run_state(&state)?)
+            }
             None => None,
         };
         let committed = validate_teamwork_run_transition(prior_state, next_state)
@@ -2372,7 +2806,7 @@ impl TeamLoomStore {
         validate_identifier("task_id", task_id)?;
         validate_identifier("owner_team", owner_team)?;
         let conn = self.lock_conn()?;
-        let tx = conn.unchecked_transaction()?;
+        let tx = self.transaction(&conn)?;
         tx.execute(
             "INSERT OR IGNORE INTO durable_tasks (
                 task_id, owner_team, status, restarts, restart_limit,
@@ -2439,7 +2873,7 @@ impl TeamLoomStore {
         }
 
         let conn = self.lock_conn()?;
-        let tx = conn.unchecked_transaction()?;
+        let tx = self.transaction(&conn)?;
         let current = Self::load_durable_task_tx(&tx, task_id)?;
         let cur_status = parse_durable_status(&current.status)?;
 
@@ -2564,7 +2998,7 @@ impl TeamLoomStore {
         }
 
         let conn = self.lock_conn()?;
-        let tx = conn.unchecked_transaction()?;
+        let tx = self.transaction(&conn)?;
 
         let task_opt = Self::load_durable_task_tx(&tx, task_id).ok();
         let Some(task) = task_opt else {
@@ -2699,7 +3133,7 @@ impl TeamLoomStore {
         now_ms: u64,
     ) -> Result<DurableTaskRecord, TeamLoomError> {
         let conn = self.lock_conn()?;
-        let tx = conn.unchecked_transaction()?;
+        let tx = self.transaction(&conn)?;
         let task = Self::load_durable_task_tx(&tx, task_id)?;
         let (next_status, next_restarts) = step_record_restart(task.restarts, task.restart_limit);
         tx.execute(
@@ -2766,7 +3200,8 @@ impl TeamLoomStore {
         validate_identifier("call_key", call_key)?;
         let args_hash = nonzero_digest_u64(&serde_json::to_vec(args_json).unwrap_or_default());
         let conn = self.lock_conn()?;
-        conn.execute(
+        let tx = self.transaction(&conn)?;
+        tx.execute(
             "INSERT INTO durable_journal (task_id, call_key, args_hash_u64, result_json, created_ms)
              VALUES (?1, ?2, ?3, ?4, ?5)",
             params![
@@ -2777,12 +3212,125 @@ impl TeamLoomStore {
                 i64::try_from(now_ms).unwrap_or(i64::MAX),
             ],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
     // -------------------------------------------------------------------------
     // Compare-And-Set Scrum Kanban (`LAW-03`) & Unified Symphony Orchestrator
     // -------------------------------------------------------------------------
+
+    // The check and write share a transaction, so concurrent archive requests cannot race a CAS.
+    fn require_scope_writable_tx(conn: &Connection, scope: &str) -> Result<(), TeamLoomError> {
+        let frozen = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM kanban_project_scopes
+             JOIN kanban_projects USING (project_id) WHERE scope = ?1 AND frozen = 1)",
+            [scope],
+            |row| row.get(0),
+        )?;
+        check_project_write(frozen, false).map_err(TeamLoomError::KanbanViolation)
+    }
+
+    /// Atomically add existing scopes to one project and optionally seal it.
+    /// A scope cannot be moved out of an archive by attaching it to a different project.
+    pub fn bind_kanban_project(
+        &self,
+        project: &str,
+        scopes: &[String],
+        freeze: bool,
+        now_ms: u64,
+    ) -> Result<KanbanProject, TeamLoomError> {
+        validate_identifier("project", project)?;
+        let conn = self.lock_conn()?;
+        let tx = self.transaction(&conn)?;
+        let frozen = tx
+            .query_row(
+                "SELECT frozen FROM kanban_projects WHERE project_id = ?1",
+                [project],
+                |row| row.get::<_, bool>(0),
+            )
+            .optional()?;
+        check_project_write(frozen.unwrap_or(false), false)
+            .map_err(TeamLoomError::KanbanViolation)?;
+        if scopes.is_empty() && !(freeze && frozen.is_some()) {
+            return Err(TeamLoomError::InvalidInput(
+                "expected at least one sprint scope".into(),
+            ));
+        }
+        tx.execute(
+            "INSERT OR IGNORE INTO kanban_projects (project_id, frozen) VALUES (?1, 0)",
+            [project],
+        )?;
+        for scope in scopes {
+            validate_identifier("scope", scope)?;
+            let owner: Option<String> = tx
+                .query_row(
+                    "SELECT p.project_id FROM kanban_sprints AS s
+                 LEFT JOIN kanban_project_scopes AS p USING (scope) WHERE s.scope = ?1",
+                    [scope],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .ok_or_else(|| TeamLoomError::NotFound(format!("sprint '{scope}'")))?;
+            check_project_write(false, owner.as_deref().is_some_and(|id| id != project))
+                .map_err(TeamLoomError::KanbanViolation)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO kanban_project_scopes (scope, project_id) VALUES (?1, ?2)",
+                params![scope, project],
+            )?;
+        }
+        if freeze {
+            tx.execute(
+                "UPDATE kanban_projects SET frozen = 1 WHERE project_id = ?1",
+                [project],
+            )?;
+        }
+        let mut stmt =
+            tx.prepare("SELECT scope FROM kanban_project_scopes WHERE project_id = ?1")?;
+        let scopes = stmt
+            .query_map([project], |r| r.get(0))?
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        drop(stmt);
+        Self::append_audit_tx(
+            &tx,
+            "kanban",
+            "operator",
+            project,
+            serde_json::json!({"action": "bind_project", "scopes": scopes, "frozen": freeze}),
+            now_ms,
+        )?;
+        tx.commit()?;
+        Ok(KanbanProject {
+            project: project.to_owned(),
+            frozen: freeze,
+            scopes,
+        })
+    }
+
+    /// List all named Kanban projects and their explicit sprint bindings.
+    pub fn list_kanban_projects(&self) -> Result<Vec<KanbanProject>, TeamLoomError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT project_id, frozen, scope FROM kanban_projects
+             JOIN kanban_project_scopes USING (project_id) ORDER BY project_id",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut projects = BTreeMap::new();
+        while let Some(row) = rows.next()? {
+            let project: String = row.get(0)?;
+            let frozen = row.get(1)?;
+            projects
+                .entry(project.clone())
+                .or_insert_with(|| KanbanProject {
+                    project,
+                    frozen,
+                    scopes: BTreeSet::new(),
+                })
+                .scopes
+                .insert(row.get(2)?);
+        }
+        Ok(projects.into_values().collect())
+    }
 
     /// Apply compare-and-set Kanban card updates on `scope` (`step_kanban_cas`).
     pub fn apply_kanban_sprint(
@@ -2827,7 +3375,8 @@ impl TeamLoomStore {
             }
         }
         let conn = self.lock_conn()?;
-        let tx = conn.unchecked_transaction()?;
+        let tx = self.transaction(&conn)?;
+        Self::require_scope_writable_tx(&tx, scope)?;
         let existing: Option<KanbanSprint> = tx
             .query_row(
                 "SELECT sprint_json FROM kanban_sprints WHERE scope = ?1",
@@ -2914,6 +3463,10 @@ impl TeamLoomStore {
     /// List all Scrum Kanban sprints.
     pub fn list_kanban_sprints(&self) -> Result<Vec<KanbanSprint>, TeamLoomError> {
         let conn = self.lock_conn()?;
+        Self::load_kanban_sprints_tx(&conn)
+    }
+
+    fn load_kanban_sprints_tx(conn: &Connection) -> Result<Vec<KanbanSprint>, TeamLoomError> {
         let mut stmt = conn.prepare("SELECT sprint_json FROM kanban_sprints ORDER BY scope ASC")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         rows.map(|r| decode_sprint(&r?)).collect()
@@ -2923,7 +3476,8 @@ impl TeamLoomStore {
     pub fn upsert_symphony_pool(&self, pool: &SymphonyPoolSpec) -> Result<(), TeamLoomError> {
         validate_identifier("pool_id", &pool.pool_id)?;
         let conn = self.lock_conn()?;
-        conn.execute(
+        let tx = self.transaction(&conn)?;
+        tx.execute(
             "INSERT INTO symphony_pools (pool_num, pool_id, is_review_pool, budget_cap_ms, used_ms)
              VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(pool_num) DO UPDATE SET
@@ -2939,30 +3493,179 @@ impl TeamLoomStore {
                 i64::try_from(pool.used_ms).unwrap_or(i64::MAX),
             ],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
-    /// Upsert a Symphony work item.
+    /// Register an immutable plan. Replaying it must not reset leases or earned points.
     pub fn upsert_symphony_issue(
         &self,
         item: &SymphonyWorkItem,
         now_ms: u64,
     ) -> Result<(), TeamLoomError> {
         validate_identifier("issue_id", &item.issue_id)?;
+        for key in &item.dependencies {
+            if let Some((scope, card)) = key.split_once('/') {
+                validate_identifier("dependency scope", scope)?;
+                validate_identifier("dependency card", card)?;
+            } else {
+                validate_identifier("dependency issue", key)?;
+            }
+        }
         let conn = self.lock_conn()?;
+        let tx = self.transaction(&conn)?;
+        let previous = match Self::load_symphony_issue_tx(&tx, &item.issue_id) {
+            Ok(current) => {
+                // An earlier installation may have no registration event. Never overwrite
+                // such an item, even if its original plan cannot be reconstructed.
+                let initial: Option<String> = tx
+                    .query_row(
+                        "SELECT json_extract(detail_json, '$.plan_hash') FROM audit_events
+                     WHERE category='symphony' AND subject=?1
+                     AND json_extract(detail_json, '$.action')='register_symphony_issue'
+                     ORDER BY event_seq LIMIT 1",
+                        [&item.issue_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                Some(match initial {
+                    Some(hash) => hash == sha256_hex(Self::issue_json(item)?.as_bytes()),
+                    None => current == *item,
+                })
+            }
+            Err(TeamLoomError::NotFound(_)) => None,
+            Err(e) => return Err(e),
+        };
+        if register_plan(previous, item.builder_pool == item.review_pool)
+            .map_err(TeamLoomError::SymphonyViolation)?
+        {
+            Self::save_issue_tx(
+                &tx,
+                item,
+                "operator",
+                "register_symphony_issue",
+                item.stored_phase,
+                now_ms,
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Link a PR once or correct a plan weight before the first worker has claimed it.
+    pub fn edit_symphony_issue(
+        &self,
+        issue_id: &str,
+        expected_version: u64,
+        linked_pr: Option<u32>,
+        weight_points: Option<u32>,
+        now_ms: u64,
+    ) -> Result<SymphonyWorkItem, TeamLoomError> {
+        let conn = self.lock_conn()?;
+        let tx = self.transaction(&conn)?;
+        let mut item = Self::load_symphony_issue_tx(&tx, issue_id)?;
+        let link = linked_pr.or(item.linked_pr);
+        let weight = weight_points.unwrap_or(item.weight_points);
+        if link == item.linked_pr && weight == item.weight_points {
+            return Err(TeamLoomError::InvalidInput(
+                "no plan change supplied".into(),
+            ));
+        }
+        let state = item.to_formal(Self::issue_circuit_tx(&tx, &item)?);
+        item.version = amend_plan(
+            state,
+            expected_version,
+            item.linked_pr.is_some() && link != item.linked_pr,
+            weight != item.weight_points,
+            item.builder_actor_num.is_some(),
+        )
+        .map_err(TeamLoomError::SymphonyViolation)?;
+        item.linked_pr = link;
+        item.is_pr_kind |= link.is_some();
+        item.weight_points = weight;
+        Self::save_issue_tx(
+            &tx,
+            &item,
+            "operator",
+            "edit_symphony_issue",
+            state.phase,
+            now_ms,
+        )?;
+        tx.commit()?;
+        Ok(item)
+    }
+
+    fn issue_json(item: &SymphonyWorkItem) -> Result<String, TeamLoomError> {
+        serde_json::to_string(item).map_err(|e| TeamLoomError::Storage(e.to_string()))
+    }
+
+    // Keep state and history in the same transaction, including timeout and recovery.
+    fn save_issue_tx(
+        conn: &Connection,
+        item: &SymphonyWorkItem,
+        actor: &str,
+        action: &str,
+        phase: SymphonyPhase,
+        now_ms: u64,
+    ) -> Result<(), TeamLoomError> {
+        let raw = Self::issue_json(item)?;
+        let mut detail = serde_json::json!({
+            "action": action, "effective_phase": format_symphony_phase(phase),
+            "version": item.version, "linked_pr": item.linked_pr, "weight_points": item.weight_points,
+        });
+        let sql = if action == "register_symphony_issue" {
+            detail["plan_hash"] = sha256_hex(raw.as_bytes()).into();
+            "INSERT INTO symphony_issues (item_json, updated_ms, issue_id) VALUES (?1, ?2, ?3)"
+        } else {
+            "UPDATE symphony_issues SET item_json = ?1, updated_ms = ?2 WHERE issue_id = ?3"
+        };
         conn.execute(
-            "INSERT INTO symphony_issues (issue_id, item_json, updated_ms)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(issue_id) DO UPDATE SET
-                item_json = excluded.item_json,
-                updated_ms = excluded.updated_ms",
+            sql,
             params![
-                item.issue_id,
-                serde_json::to_string(item).unwrap_or_else(|_| "{}".to_string()),
+                raw,
                 i64::try_from(now_ms).unwrap_or(i64::MAX),
+                item.issue_id
             ],
         )?;
-        Ok(())
+        Self::append_audit_tx(conn, "symphony", actor, &item.issue_id, detail, now_ms)
+    }
+
+    fn issue_circuit_tx(
+        conn: &Connection,
+        item: &SymphonyWorkItem,
+    ) -> Result<Option<CircuitState>, TeamLoomError> {
+        let Some(pr) = item.linked_pr else {
+            return Ok(None);
+        };
+        match Self::load_circuit_full_tx(conn, pr) {
+            Ok(circuit) => Ok(Some(circuit.formal)),
+            Err(TeamLoomError::NotFound(_)) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    // Pre-upgrade claims also recorded the team name and effective phase. Reading that
+    // append-only history avoids both a second builder ledger and a last-builder-only check.
+    fn check_reviewer_tx(
+        conn: &Connection,
+        item: &SymphonyWorkItem,
+        actor: u32,
+        linked: Option<CircuitState>,
+    ) -> Result<u32, TeamLoomError> {
+        let mut stmt = conn.prepare(
+            "SELECT t.team_num FROM audit_events a JOIN teams t ON t.team_name=a.actor
+             WHERE a.category='symphony' AND a.subject=?1
+             AND json_extract(a.detail_json,'$.action')='claim_symphony_issue'
+             AND json_extract(a.detail_json,'$.effective_phase') IN ('prepare','join')
+             UNION SELECT team_num FROM teams WHERE team_num=?2",
+        )?;
+        let builders = stmt
+            .query_map(params![item.issue_id, item.builder_actor_num], |r| {
+                r.get::<_, u32>(0)
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        independent_reviewer(actor, &builders, linked.map(|c| c.owner_team))
+            .map_err(TeamLoomError::SymphonyViolation)
     }
 
     /// Load an existing Symphony work item by `issue_id`.
@@ -2983,7 +3686,7 @@ impl TeamLoomStore {
         validate_identifier("issue_id", issue_id)?;
         validate_identifier("holder_team", holder_team)?;
         let conn = self.lock_conn()?;
-        let tx = conn.unchecked_transaction()?;
+        let tx = self.transaction(&conn)?;
 
         let mode_str: String =
             tx.query_row("SELECT project_mode FROM meta WHERE id = 1", [], |r| {
@@ -2996,126 +3699,68 @@ impl TeamLoomStore {
         };
 
         let holder_snap = Self::load_seat_snapshot_tx(&tx, holder_team)?;
-        let mut item = Self::load_symphony_issue_tx(&tx, issue_id)?;
-        let linked_circuit = match item.linked_pr {
-            Some(pr) => Self::load_circuit_full_tx(&tx, pr).ok().map(|c| c.formal),
-            None => None,
-        };
-        let eff_phase = compute_effective_phase(&item, linked_circuit);
-        let target_pool_num = teamloom_formal::symphony::pool_for_phase(
-            item.builder_pool,
-            item.review_pool,
-            eff_phase,
-        );
-
-        let (pool_used_ms, pool_cap_ms) = tx
-            .query_row(
-                "SELECT used_ms, budget_cap_ms FROM symphony_pools WHERE pool_num = ?1",
-                params![target_pool_num],
-                |r| {
-                    let u: i64 = r.get(0)?;
-                    let c: i64 = r.get(1)?;
-                    Ok((
-                        u64::try_from(u).unwrap_or(0),
-                        u64::try_from(c).unwrap_or(86_400_000),
-                    ))
-                },
-            )
-            .optional()?
-            .unwrap_or((0, 86_400_000));
-
-        let all_items = Self::load_all_symphony_issues_tx(&tx)?;
-        let mut pool_active = 0u32;
-        let mut total_active = 0u32;
-        let mut open_trees = 0u32;
-        let mut final_wip = 0u32;
-        let mut merge_active = 0u32;
-        let mut lab_active = 0u32;
-        let mut accepted_ids = BTreeMap::new();
-        for other in &all_items {
-            if other.accepted {
-                accepted_ids.insert(other.issue_id.clone(), true);
-            }
-            if other.stage == SymphonyStage::Active {
-                let oc = other
-                    .linked_pr
-                    .and_then(|pr| Self::load_circuit_full_tx(&tx, pr).ok().map(|x| x.formal));
-                let op = compute_effective_phase(other, oc);
-                let op_pool = teamloom_formal::symphony::pool_for_phase(
-                    other.builder_pool,
-                    other.review_pool,
-                    op,
-                );
-                total_active = total_active.saturating_add(1);
-                open_trees = open_trees.saturating_add(1);
-                if op_pool == target_pool_num {
-                    pool_active = pool_active.saturating_add(1);
-                }
-                if !matches!(op, SymphonyPhase::Prepare | SymphonyPhase::Join) {
-                    final_wip = final_wip.saturating_add(1);
-                }
-                if op == SymphonyPhase::Merge {
-                    merge_active = merge_active.saturating_add(1);
-                }
-                if op == SymphonyPhase::Lab {
-                    lab_active = lab_active.saturating_add(1);
-                }
-            }
-        }
-        let unresolved_deps = u32::try_from(
-            item.dependencies
-                .iter()
-                .filter(|d| !accepted_ids.contains_key(*d))
-                .count(),
-        )
-        .unwrap_or(u32::MAX);
-
-        let occ = OccupancySnapshot {
-            pool_active,
-            total_active,
-            open_trees,
-            final_check_wip: final_wip,
-            merge_active,
-            lab_active,
-            pool_used_ms,
-            pool_cap_ms,
-            unresolved_dependencies: unresolved_deps,
-        };
-
-        let _assigned_pool = evaluate_dispatch(mode, &item, linked_circuit, ceilings, occ)
+        let sprints = Self::load_kanban_sprints_tx(&tx)?;
+        let schedule = Schedule::load(&tx, mode, ceilings, &sprints, now_ms)?;
+        let (item, state) = schedule
+            .items
+            .iter()
+            .find(|(i, _)| i.issue_id == issue_id)
+            .ok_or_else(|| {
+                TeamLoomError::NotFound(format!("symphony issue '{issue_id}' not found"))
+            })?;
+        schedule
+            .evaluate(item, *state)
+            .1
             .map_err(TeamLoomError::SymphonyViolation)?;
-
+        let eff_phase = state.phase;
+        let mut item = item.clone();
         item.stage = SymphonyStage::Active;
         item.version = item.version.saturating_add(1);
         item.holder_team = Some(holder_team.to_string());
         if matches!(eff_phase, SymphonyPhase::Prepare | SymphonyPhase::Join) {
             item.builder_actor_num = Some(holder_snap.team_id);
+        } else {
+            Self::check_reviewer_tx(
+                &tx,
+                &item,
+                holder_snap.team_id,
+                Self::issue_circuit_tx(&tx, &item)?,
+            )?;
         }
         item.claimed_at_ms = Some(now_ms);
         item.lease_expires_ms = Some(now_ms.saturating_add(lease_ms.max(1)));
 
-        tx.execute(
-            "UPDATE symphony_issues SET item_json = ?1, updated_ms = ?2 WHERE issue_id = ?3",
-            params![
-                serde_json::to_string(&item).unwrap_or_else(|_| "{}".to_string()),
-                i64::try_from(now_ms).unwrap_or(i64::MAX),
-                issue_id,
-            ],
-        )?;
-        Self::append_audit_tx(
+        Self::save_issue_tx(
             &tx,
-            "symphony",
+            &item,
             holder_team,
-            issue_id,
-            serde_json::json!({
-                "action": "claim_symphony_issue",
-                "effective_phase": format_symphony_phase(eff_phase),
-                "version": item.version,
-            }),
+            "claim_symphony_issue",
+            eff_phase,
             now_ms,
         )?;
         tx.commit()?;
         Ok((item, eff_phase))
+    }
+
+    // Every lease releases its reserved time exactly once on completion, recovery or acceptance.
+    fn charge_pool_tx(
+        conn: &Connection,
+        item: &SymphonyWorkItem,
+        phase: SymphonyPhase,
+        elapsed_ms: u64,
+        now_ms: u64,
+    ) -> Result<(), TeamLoomError> {
+        let pool =
+            teamloom_formal::symphony::pool_for_phase(item.builder_pool, item.review_pool, phase);
+        let measured = now_ms
+            .saturating_sub(item.claimed_at_ms.unwrap_or(now_ms))
+            .max(elapsed_ms)
+            .max(1);
+        conn.execute(
+            "UPDATE symphony_pools SET used_ms = used_ms + MIN(?1, 9223372036854775807 - used_ms) WHERE pool_num = ?2",
+            params![i64::try_from(measured).unwrap_or(i64::MAX), pool],
+        )?;
+        Ok(())
     }
 
     /// Advance an `Active` Symphony work item to its next stored phase (`next_symphony_phase`).
@@ -3126,54 +3771,55 @@ impl TeamLoomStore {
         elapsed_ms: u64,
         now_ms: u64,
     ) -> Result<SymphonyWorkItem, TeamLoomError> {
-        let conn = self.lock_conn()?;
-        let tx = conn.unchecked_transaction()?;
-        let mut item = Self::load_symphony_issue_tx(&tx, issue_id)?;
-        if item.version != expected_version {
-            return Err(TeamLoomError::SymphonyViolation(
-                teamloom_formal::symphony::SymphonyError::StaleIssueVersion,
-            ));
-        }
-        if item.stage != SymphonyStage::Active {
-            return Err(TeamLoomError::SymphonyViolation(
-                teamloom_formal::symphony::SymphonyError::InvalidTransition,
-            ));
-        }
-        let linked_circuit = item
-            .linked_pr
-            .and_then(|pr| Self::load_circuit_full_tx(&tx, pr).ok().map(|c| c.formal));
-        let eff_phase = compute_effective_phase(&item, linked_circuit);
-        let pool_num = teamloom_formal::symphony::pool_for_phase(
-            item.builder_pool,
-            item.review_pool,
-            eff_phase,
-        );
-        let measured_ms = item
-            .claimed_at_ms
-            .map_or(elapsed_ms, |start| {
-                now_ms.saturating_sub(start).max(elapsed_ms)
-            })
-            .max(1);
-        tx.execute(
-            "UPDATE symphony_pools SET used_ms = used_ms + ?1 WHERE pool_num = ?2",
-            params![i64::try_from(measured_ms).unwrap_or(0), pool_num],
+        let holder = self.get_symphony_issue(issue_id)?.holder_team.ok_or(
+            TeamLoomError::SymphonyViolation(SymphonyError::LeaseNotHeld),
         )?;
+        self.complete_symphony_phase_as(issue_id, expected_version, &holder, elapsed_ms, now_ms)
+    }
 
-        if let Some(next_p) = next_symphony_phase(item.is_pr_kind, eff_phase) {
-            item.stored_phase = next_p;
-            item.stage = SymphonyStage::Backlog;
-            item.holder_team = None;
-            item.claimed_at_ms = None;
-            item.lease_expires_ms = None;
-            item.version = item.version.saturating_add(1);
+    /// Complete as the authenticated holder, checking identity and deadline under the write lock.
+    pub fn complete_symphony_phase_as(
+        &self,
+        issue_id: &str,
+        expected_version: u64,
+        holder: &str,
+        elapsed_ms: u64,
+        now_ms: u64,
+    ) -> Result<SymphonyWorkItem, TeamLoomError> {
+        let conn = self.lock_conn()?;
+        let tx = self.transaction(&conn)?;
+        let mut item = Self::load_symphony_issue_tx(&tx, issue_id)?;
+        let linked = Self::issue_circuit_tx(&tx, &item)?;
+        let state = item.to_formal(linked);
+        check_submission(
+            state,
+            expected_version,
+            item.holder_team.as_deref() == Some(holder),
+            now_ms,
+        )
+        .map_err(TeamLoomError::SymphonyViolation)?;
+        let eff_phase = state.phase;
+        if !matches!(eff_phase, SymphonyPhase::Prepare | SymphonyPhase::Join) {
+            let reviewer = Self::load_seat_snapshot_tx(&tx, holder)?;
+            Self::check_reviewer_tx(&tx, &item, reviewer.team_id, linked)?;
         }
-        tx.execute(
-            "UPDATE symphony_issues SET item_json = ?1, updated_ms = ?2 WHERE issue_id = ?3",
-            params![
-                serde_json::to_string(&item).unwrap_or_else(|_| "{}".to_string()),
-                i64::try_from(now_ms).unwrap_or(i64::MAX),
-                issue_id,
-            ],
+        let next = next_symphony_phase(state.is_pr_kind, eff_phase).ok_or(
+            TeamLoomError::SymphonyViolation(SymphonyError::InvalidTransition),
+        )?;
+        Self::charge_pool_tx(&tx, &item, eff_phase, elapsed_ms, now_ms)?;
+        item.stored_phase = next;
+        item.stage = SymphonyStage::Backlog;
+        item.holder_team = None;
+        item.claimed_at_ms = None;
+        item.lease_expires_ms = None;
+        item.version = item.version.saturating_add(1);
+        Self::save_issue_tx(
+            &tx,
+            &item,
+            holder,
+            "complete_symphony_phase",
+            eff_phase,
+            now_ms,
         )?;
         tx.commit()?;
         Ok(item)
@@ -3183,25 +3829,23 @@ impl TeamLoomStore {
     /// offers until `recover_symphony_issue` verifies worker termination!
     pub fn sweep_symphony_timeouts(&self, now_ms: u64) -> Result<Vec<String>, TeamLoomError> {
         let conn = self.lock_conn()?;
-        let tx = conn.unchecked_transaction()?;
+        let tx = self.transaction(&conn)?;
         let items = Self::load_all_symphony_issues_tx(&tx)?;
         let mut fenced = Vec::new();
         for mut item in items {
-            let linked = item
-                .linked_pr
-                .and_then(|pr| Self::load_circuit_full_tx(&tx, pr).ok().map(|c| c.formal));
+            let linked = Self::issue_circuit_tx(&tx, &item)?;
             let (next_formal, timed_out) = check_lease_timeout(item.to_formal(linked), now_ms)
                 .map_err(TeamLoomError::SymphonyViolation)?;
             if timed_out {
                 item.stage = next_formal.stage;
                 item.version = next_formal.version;
-                tx.execute(
-                    "UPDATE symphony_issues SET item_json = ?1, updated_ms = ?2 WHERE issue_id = ?3",
-                    params![
-                        serde_json::to_string(&item).unwrap_or_else(|_| "{}".to_string()),
-                        i64::try_from(now_ms).unwrap_or(i64::MAX),
-                        item.issue_id,
-                    ],
+                Self::save_issue_tx(
+                    &tx,
+                    &item,
+                    "system",
+                    "sweep_symphony_timeouts",
+                    next_formal.phase,
+                    now_ms,
                 )?;
                 fenced.push(item.issue_id);
             }
@@ -3218,29 +3862,47 @@ impl TeamLoomStore {
         termination_verified: bool,
         now_ms: u64,
     ) -> Result<SymphonyWorkItem, TeamLoomError> {
+        self.recover_symphony_issue_as(
+            "operator",
+            issue_id,
+            expected_version,
+            termination_verified,
+            now_ms,
+        )
+    }
+
+    /// Record the acting supervisor along with the item transition.
+    pub fn recover_symphony_issue_as(
+        &self,
+        actor: &str,
+        issue_id: &str,
+        expected_version: u64,
+        termination_verified: bool,
+        now_ms: u64,
+    ) -> Result<SymphonyWorkItem, TeamLoomError> {
         let conn = self.lock_conn()?;
-        let tx = conn.unchecked_transaction()?;
+        let tx = self.transaction(&conn)?;
         let mut item = Self::load_symphony_issue_tx(&tx, issue_id)?;
-        let linked = item
-            .linked_pr
-            .and_then(|pr| Self::load_circuit_full_tx(&tx, pr).ok().map(|c| c.formal));
+        let linked = Self::issue_circuit_tx(&tx, &item)?;
         let recovered = step_recover_uncertain(
             item.to_formal(linked),
             expected_version,
             termination_verified,
         )
         .map_err(TeamLoomError::SymphonyViolation)?;
+        Self::charge_pool_tx(&tx, &item, recovered.phase, 0, now_ms)?;
+        item.claimed_at_ms = None;
         item.stage = recovered.stage;
         item.version = recovered.version;
         item.lease_expires_ms = None;
         item.holder_team = None;
-        tx.execute(
-            "UPDATE symphony_issues SET item_json = ?1, updated_ms = ?2 WHERE issue_id = ?3",
-            params![
-                serde_json::to_string(&item).unwrap_or_else(|_| "{}".to_string()),
-                i64::try_from(now_ms).unwrap_or(i64::MAX),
-                issue_id,
-            ],
+        Self::save_issue_tx(
+            &tx,
+            &item,
+            actor,
+            "recover_symphony_issue",
+            recovered.phase,
+            now_ms,
         )?;
         tx.commit()?;
         Ok(item)
@@ -3256,19 +3918,25 @@ impl TeamLoomStore {
         now_ms: u64,
     ) -> Result<(SymphonyWorkItem, u32), TeamLoomError> {
         let conn = self.lock_conn()?;
-        let tx = conn.unchecked_transaction()?;
+        let tx = self.transaction(&conn)?;
         let reviewer_snap = Self::load_seat_snapshot_tx(&tx, reviewer_team)?;
         let mut item = Self::load_symphony_issue_tx(&tx, issue_id)?;
-        let linked = item
-            .linked_pr
-            .and_then(|pr| Self::load_circuit_full_tx(&tx, pr).ok().map(|c| c.formal));
+        let linked = Self::issue_circuit_tx(&tx, &item)?;
         let cur_pts: u32 =
             tx.query_row("SELECT project_points FROM meta WHERE id = 1", [], |r| {
                 r.get(0)
             })?;
-        let builder_num = item.builder_actor_num.unwrap_or(0);
+        let state = item.to_formal(linked);
+        check_submission(
+            state,
+            expected_version,
+            item.holder_team.as_deref() == Some(reviewer_team),
+            now_ms,
+        )
+        .map_err(TeamLoomError::SymphonyViolation)?;
+        let builder_num = Self::check_reviewer_tx(&tx, &item, reviewer_snap.team_id, linked)?;
         let (accepted_formal, next_pts) = step_accept_issue(
-            item.to_formal(linked),
+            state,
             expected_version,
             builder_num,
             reviewer_snap.team_id,
@@ -3276,6 +3944,9 @@ impl TeamLoomStore {
         )
         .map_err(TeamLoomError::SymphonyViolation)?;
 
+        Self::charge_pool_tx(&tx, &item, accepted_formal.phase, 0, now_ms)?;
+        item.claimed_at_ms = None;
+        item.holder_team = None;
         item.stage = accepted_formal.stage;
         item.accepted = accepted_formal.accepted;
         item.lease_expires_ms = None;
@@ -3285,13 +3956,13 @@ impl TeamLoomStore {
             "UPDATE meta SET project_points = ?1 WHERE id = 1",
             params![next_pts],
         )?;
-        tx.execute(
-            "UPDATE symphony_issues SET item_json = ?1, updated_ms = ?2 WHERE issue_id = ?3",
-            params![
-                serde_json::to_string(&item).unwrap_or_else(|_| "{}".to_string()),
-                i64::try_from(now_ms).unwrap_or(i64::MAX),
-                issue_id,
-            ],
+        Self::save_issue_tx(
+            &tx,
+            &item,
+            reviewer_team,
+            "accept_symphony_issue",
+            accepted_formal.phase,
+            now_ms,
         )?;
         tx.commit()?;
         Ok((item, next_pts))
@@ -3304,12 +3975,21 @@ impl TeamLoomStore {
         expected_version: u64,
         now_ms: u64,
     ) -> Result<(SymphonyWorkItem, u32), TeamLoomError> {
+        self.invalidate_symphony_issue_as("operator", issue_id, expected_version, now_ms)
+    }
+
+    /// Record the acting supervisor along with the item transition.
+    pub fn invalidate_symphony_issue_as(
+        &self,
+        actor: &str,
+        issue_id: &str,
+        expected_version: u64,
+        now_ms: u64,
+    ) -> Result<(SymphonyWorkItem, u32), TeamLoomError> {
         let conn = self.lock_conn()?;
-        let tx = conn.unchecked_transaction()?;
+        let tx = self.transaction(&conn)?;
         let mut item = Self::load_symphony_issue_tx(&tx, issue_id)?;
-        let linked = item
-            .linked_pr
-            .and_then(|pr| Self::load_circuit_full_tx(&tx, pr).ok().map(|c| c.formal));
+        let linked = Self::issue_circuit_tx(&tx, &item)?;
         let cur_pts: u32 =
             tx.query_row("SELECT project_points FROM meta WHERE id = 1", [], |r| {
                 r.get(0)
@@ -3326,13 +4006,13 @@ impl TeamLoomStore {
             "UPDATE meta SET project_points = ?1 WHERE id = 1",
             params![next_pts],
         )?;
-        tx.execute(
-            "UPDATE symphony_issues SET item_json = ?1, updated_ms = ?2 WHERE issue_id = ?3",
-            params![
-                serde_json::to_string(&item).unwrap_or_else(|_| "{}".to_string()),
-                i64::try_from(now_ms).unwrap_or(i64::MAX),
-                issue_id,
-            ],
+        Self::save_issue_tx(
+            &tx,
+            &item,
+            actor,
+            "invalidate_symphony_issue",
+            inv_formal.phase,
+            now_ms,
         )?;
         tx.commit()?;
         Ok((item, next_pts))
@@ -3348,11 +4028,13 @@ impl TeamLoomStore {
         let code = raw[..12].to_string();
         let expires_ms = now_ms.saturating_add(600_000);
         let conn = self.lock_conn()?;
-        conn.execute(
+        let tx = self.transaction(&conn)?;
+        tx.execute(
             "INSERT INTO browser_pairings (code_12hex, approved, session_token_sha256, expires_ms)
              VALUES (?1, 0, NULL, ?2)",
             params![code, i64::try_from(expires_ms).unwrap_or(i64::MAX)],
         )?;
+        tx.commit()?;
         Ok(code)
     }
 
@@ -3372,7 +4054,7 @@ impl TeamLoomStore {
             ));
         }
         let conn = self.lock_conn()?;
-        let tx = conn.unchecked_transaction()?;
+        let tx = self.transaction(&conn)?;
         let row: Option<(i32, i64)> = tx
             .query_row(
                 "SELECT approved, expires_ms FROM browser_pairings WHERE code_12hex = ?1",
@@ -3473,7 +4155,8 @@ impl TeamLoomStore {
     pub fn status_snapshot(&self, now_ms: u64) -> Result<SystemStatusSnapshot, TeamLoomError> {
         let teams = self.list_seats(now_ms)?;
         let pr_circuits = self.list_pr_circuits()?;
-        let kanban_sprints = self.list_kanban_sprints()?;
+        let kanban_projects = self.list_kanban_projects()?;
+
         let laws = self.list_laws()?;
         let conn = self.lock_conn()?;
         let (leader_epoch, project_points, project_mode): (u64, u32, String) = conn.query_row(
@@ -3484,15 +4167,25 @@ impl TeamLoomStore {
                 Ok((u64::try_from(ep).unwrap_or(1), r.get(1)?, r.get(2)?))
             },
         )?;
-        let raw_issues = Self::load_all_symphony_issues_tx(&conn)?;
-        let mut symphony_issues = Vec::with_capacity(raw_issues.len());
-        for item in raw_issues {
-            let linked = item
-                .linked_pr
-                .and_then(|pr| Self::load_circuit_full_tx(&conn, pr).ok().map(|c| c.formal));
-            let eff = compute_effective_phase(&item, linked);
-            symphony_issues.push((item, format_symphony_phase(eff).to_string()));
-        }
+        let kanban_sprints = Self::load_kanban_sprints_tx(&conn)?;
+        let mode = if project_mode.eq_ignore_ascii_case("frozen") {
+            ProjectMode::Frozen
+        } else {
+            ProjectMode::ActiveBuild
+        };
+        let dispatch = Schedule::load(
+            &conn,
+            mode,
+            teamloom_symphony::WorkflowPolicy::default().formal_ceilings(),
+            &kanban_sprints,
+            now_ms,
+        )?;
+        let schedule = dispatch.view(&kanban_sprints);
+        let symphony_issues = dispatch
+            .items
+            .into_iter()
+            .map(|(item, state)| (item, format_symphony_phase(state.phase).to_string()))
+            .collect();
         let total_a2a: i64 =
             conn.query_row("SELECT COUNT(*) FROM a2a_messages", [], |r| r.get(0))?;
         let unread_a2a: i64 = conn.query_row(
@@ -3509,7 +4202,9 @@ impl TeamLoomStore {
             teams,
             pr_circuits,
             kanban_sprints,
+            kanban_projects,
             symphony_issues,
+            schedule,
             laws,
             total_a2a_messages: u64::try_from(total_a2a).unwrap_or(0),
             unread_a2a_messages: u64::try_from(unread_a2a).unwrap_or(0),
@@ -4020,17 +4715,11 @@ impl TeamLoomStore {
     ) -> Result<Vec<SymphonyWorkItem>, TeamLoomError> {
         let mut stmt =
             conn.prepare("SELECT item_json FROM symphony_issues ORDER BY issue_id ASC")?;
-        let rows = stmt.query_map([], |r| {
-            let j: String = r.get(0)?;
-            Ok(serde_json::from_str::<SymphonyWorkItem>(&j).ok())
-        })?;
-        let mut out = Vec::new();
-        for r in rows {
-            if let Some(item) = r? {
-                out.push(item);
-            }
-        }
-        Ok(out)
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        rows.map(|row| {
+            serde_json::from_str(&row?).map_err(|e| TeamLoomError::Storage(e.to_string()))
+        })
+        .collect()
     }
 }
 

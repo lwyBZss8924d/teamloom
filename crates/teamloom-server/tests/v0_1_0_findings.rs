@@ -116,6 +116,9 @@ impl Board {
         });
         let (status, change) = self.post("header", "/api/scrum/circuits", body).await;
         assert_eq!(status, StatusCode::OK);
+        let (sync, record) = self.push("operator", HEAD_1, &diff("good();")).await;
+        assert_eq!(sync, StatusCode::OK);
+        assert_eq!(record["patch_hash"], change["patch_hash"]);
         change["patch_hash"]
             .as_str()
             .expect("patch_hash")
@@ -537,4 +540,295 @@ fn o7_agents_keep_their_permission_prompts() {
         .expect("command");
         assert!(!command.contains("--dangerously"), "{command}");
     }
+}
+
+#[tokio::test]
+async fn t3_old_pass_cannot_clear_a_new_hold_or_spend_a_judge_grant() {
+    let board = Board::new().await;
+    let patch = board.register().await;
+    board.push("operator", HEAD_1, &diff("good();")).await;
+    for (verdict, report, count) in [("pass", "a", 0), ("hold", "b", 1), ("pass", "a", 1)] {
+        let body = json!({
+            "pr_number":7, "is_delivery_gate":false, "reviewer_team":"verifier",
+            "target_patch_hash":patch, "verdict":verdict, "report":report.repeat(64)
+        });
+        let (status, row) = board.post("verifier", "/api/scrum/review", body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(row["objection_count"], count);
+        if verdict == "hold" {
+            let (status,waived) = board.post("pair","/api/scrum/judge-accept-residuals",json!({
+                "pr_number":7,"caller_team":"pair","target_patch_hash":patch,"rationale_en":"Accepted."
+            })).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(waived["judge_grants_used"], 0);
+        } else if count == 1 {
+            assert_eq!(row["verifier_verdict"], "hold");
+            assert_eq!(row["residual_accepted_patch_hash"], patch);
+        }
+    }
+    assert!(refused(
+        board.review("verifier", false, &patch, "pass").await
+    ));
+    let (status, row) = board
+        .post(
+            "verifier",
+            "/api/scrum/review",
+            json!({
+                "pr_number":7,"is_delivery_gate":false,"reviewer_team":"verifier",
+                "target_patch_hash":patch, "verdict":"hold","report":"b".repeat(64)
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(row["residual_accepted_patch_hash"], patch);
+}
+
+#[tokio::test]
+async fn plan_edits_require_operator_version_and_unclaimed_weight() {
+    let board = Board::new().await;
+    board.item(60_000, json!({})).await;
+    let edit = "/api/symphony/edit-issue";
+    let patch = json!({"issue_id":"ITEM-1", "expected_version":1,"weight_points":8});
+    assert_eq!(
+        board.post("author", edit, patch.clone()).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(board.post("operator", edit, patch).await.1["version"], 2);
+    let changed = board.work_item(json!({"weight_points":9}));
+    assert_eq!(
+        board
+            .post("operator", "/api/symphony/issues", changed)
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    let original = board.work_item(json!({}));
+    let replay = board
+        .post("operator", "/api/symphony/issues", original)
+        .await
+        .1;
+    assert_eq!(replay["item"]["weight_points"], 8);
+    let mut link = json!({"issue_id":"ITEM-1", "expected_version":1,"linked_pr":7});
+    assert_eq!(
+        board.post("operator", edit, link.clone()).await.0,
+        StatusCode::CONFLICT
+    );
+    link["expected_version"] = json!(2);
+    assert_eq!(board.post("operator", edit, link).await.1["linked_pr"], 7);
+    let relink = json!({"issue_id":"ITEM-1", "expected_version":3,"linked_pr":8});
+    assert_eq!(
+        board.post("operator", edit, relink).await.0,
+        StatusCode::CONFLICT
+    );
+    let claim = json!({"issue_id":"ITEM-1","holder_team":"author"});
+    assert_eq!(
+        board.post("author", "/api/symphony/claim", claim).await.0,
+        StatusCode::OK
+    );
+    let lease = json!({"issue_id":"ITEM-1","expected_version":4});
+    for other in ["operator", "other-builder"] {
+        assert!(refused(
+            board
+                .post(other, "/api/symphony/complete-phase", lease.clone())
+                .await
+                .0
+        ));
+    }
+    let change = json!({"issue_id":"ITEM-1","expected_version":4,"weight_points":42});
+    assert_eq!(
+        board.post("operator", edit, change).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        board
+            .post("author", "/api/symphony/complete-phase", lease)
+            .await
+            .0,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn imported_items_use_repository_truth_and_exclude_the_change_owner() {
+    let board = Board::new().await;
+    board
+        .item(60_000, json!({"linked_pr":7, "stored_phase":"review"}))
+        .await;
+    let claim = |actor| json!({"issue_id":"ITEM-1", "holder_team":actor});
+    let path = "/api/symphony/claim";
+    assert_eq!(
+        board.post("verifier", path, claim("verifier")).await.0,
+        StatusCode::CONFLICT
+    );
+    let hash = board.register().await;
+    assert_eq!(
+        board.post("verifier", path, claim("verifier")).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        board.review("verifier", false, &hash, "pass").await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        board.review("delivery", true, &hash, "pass").await,
+        StatusCode::OK
+    );
+    assert_eq!(board.ci("operator", HEAD_1).await, StatusCode::OK);
+    assert_eq!(board.permit().await, StatusCode::OK);
+    assert_eq!(board.merged("operator", HEAD_1).await, StatusCode::OK);
+    assert_eq!(
+        board.post("author", path, claim("author")).await.0,
+        StatusCode::CONFLICT
+    );
+    let (status, lease) = board.post("verifier", path, claim("verifier")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(lease["effective_phase"], "Lab");
+}
+
+#[tokio::test]
+async fn repository_reporting_is_separate_from_registration_review_and_operator_control() {
+    let mut board = Board::new().await;
+    for forbidden in ["", "key-operator", "key-verifier"] {
+        assert!(board
+            .store
+            .as_ref()
+            .clone()
+            .with_repository_token(forbidden)
+            .is_err());
+    }
+    let reporter = board
+        .store
+        .as_ref()
+        .clone()
+        .with_repository_token("key-repository")
+        .expect("reporter");
+    board.app = build_router(Arc::new(reporter));
+    assert!(refused(
+        board
+            .seat("operator", "stranger", "pr-verifier", "key-repository")
+            .await
+            .0
+    ));
+    assert_eq!(
+        board
+            .seat("operator", "stranger", "pr-verifier", "key-stranger")
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert!(refused(
+        board
+            .call(Method::GET, "repository", "/api/status", Body::empty())
+            .await
+            .0
+    ));
+
+    let register = json!({
+        "pr_number": 7, "caller_team": "header", "owner_team": "author",
+        "verifier_team":"verifier","delivery_team":"delivery",
+        "head_sha": HEAD_1, "base_sha": BASE, "diff_text": diff("one();")
+    });
+    let mut other = register.clone();
+    other["caller_team"] = json!("stranger");
+    assert!(refused(
+        board.post("stranger", "/api/scrum/circuits", other).await.0
+    ));
+    let (status, draft) = board.post("header", "/api/scrum/circuits", register).await;
+    assert_eq!(status, StatusCode::OK);
+    let proposed = draft["patch_hash"].as_str().expect("advisory digest");
+    assert!(refused(
+        board.review("verifier", false, proposed, "pass").await
+    ));
+    assert!(refused(board.ci("repository", HEAD_1).await));
+    assert!(refused(
+        board.push("operator", HEAD_1, &diff("one();")).await.0
+    ));
+    let (status, synced) = board.push("repository", HEAD_1, &diff("two();")).await;
+    assert_eq!(status, StatusCode::OK);
+    let patch = synced["patch_hash"].as_str().expect("trusted digest");
+    assert_ne!(patch, proposed);
+    assert!(refused(
+        board.review("verifier", false, proposed, "pass").await
+    ));
+    assert!(refused(
+        board.review("stranger", false, patch, "hold").await
+    ));
+    for caller in ["operator", "repository"] {
+        assert!(refused(
+            board
+                .post(
+                    caller,
+                    "/api/scrum/review",
+                    json!({
+                        "pr_number":7,"is_delivery_gate":false,"reviewer_team":"verifier",
+                        "target_patch_hash":patch,"verdict":"pass"
+                    })
+                )
+                .await
+                .0
+        ));
+    }
+    assert!(refused(board.ci("operator", HEAD_1).await));
+    assert_eq!(
+        board.review("verifier", false, patch, "pass").await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        board.review("delivery", true, patch, "pass").await,
+        StatusCode::OK
+    );
+    let ci = json!({"pr_number":7,"target_head_sha":HEAD_1,"ci_state":"success"});
+    let (code, payload) = board.post("repository", "/api/scrum/ci", ci.clone()).await;
+    assert_eq!(code, StatusCode::OK, "{payload}");
+    assert_eq!(payload["repository_check"], "success", "{payload}");
+    assert_eq!(
+        board
+            .seat("operator", "verifier", "builder", "key-verifier")
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert!(refused(board.permit().await));
+    assert!(refused(
+        board.review("verifier", false, patch, "pass").await
+    ));
+    assert_eq!(
+        board
+            .post("repository", "/api/scrum/ci", ci.clone())
+            .await
+            .1["repository_check"],
+        "pending"
+    );
+    assert_eq!(
+        board.review("verifier", false, patch, "hold").await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        board.post("repository", "/api/scrum/ci", ci).await.1["repository_check"],
+        "failure"
+    );
+    assert!(refused(board.permit().await));
+    assert!(refused(board.merged("operator", HEAD_1).await));
+    assert_eq!(board.merged("repository", HEAD_1).await, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn admin_can_neither_sign_a_seat_message_nor_ack_as_its_addressee() {
+    let board = Board::new().await;
+    let envelope = json!({"from_team":"header","to_team":"author","kind":"dispatch","in_reply_to":null,
+        "subject":"Work","body_en":"Please review.","attachments":[],"ttl_ms":3600000,"request_wake":false});
+    assert_eq!(
+        board.post("operator", "/api/a2a/send", envelope).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let id = board.send("header", "author", "progress", None).await;
+    let ack = json!({"msg_id":id,"actor_team":"author"});
+    assert_eq!(
+        board.post("operator", "/api/a2a/ack", ack.clone()).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        board.post("author", "/api/a2a/ack", ack).await.0,
+        StatusCode::OK
+    );
 }

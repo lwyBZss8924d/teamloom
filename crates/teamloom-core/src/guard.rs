@@ -211,42 +211,42 @@ pub fn verify_sha256_match(expected_hex: &str, observed_bytes: &[u8]) -> bool {
 /// Unlike `git patch-id --stable`, `--verbatim` preserves indentation and whitespace semantics so
 /// moving a statement into or out of a Python `if` guard always produces a distinct patch identity!
 pub fn compute_verbatim_patch_id(diff_bytes: &[u8]) -> Result<(String, u64), TeamLoomError> {
-    if let Ok(mut child) = Command::new("git")
+    let mut child = Command::new("git")
         .args(["patch-id", "--verbatim"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .spawn()
-    {
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(diff_bytes);
-        }
-        if let Ok(output) = child.wait_with_output() {
-            if output.status.success() {
-                let text = String::from_utf8_lossy(&output.stdout);
-                let mut commit_patch_ids = Vec::new();
-                for line in text.lines() {
-                    if let Some(first_tok) = line.split_whitespace().next() {
-                        if is_valid_git_oid_bytes(first_tok.as_bytes()) {
-                            commit_patch_ids.push(first_tok.to_string());
-                        }
-                    }
-                }
-                if commit_patch_ids.len() == 1 {
-                    let single = &commit_patch_ids[0];
-                    let id = nonzero_digest_u64(single.as_bytes());
-                    return Ok((single.clone(), id));
-                } else if commit_patch_ids.len() > 1 {
-                    let joined = commit_patch_ids.join("\n");
-                    let series_hex = sha256_hex(joined.as_bytes())[..40].to_string();
-                    let id = nonzero_digest_u64(series_hex.as_bytes());
-                    return Ok((series_hex, id));
-                }
-            }
-        }
+        .spawn()?;
+    let mut pipe = child
+        .stdin
+        .take()
+        .ok_or_else(|| TeamLoomError::Io("missing git patch-id pipe".into()))?;
+    // Drain stdout concurrently, including long series where either pipe could fill first.
+    let output = std::thread::scope(|scope| -> Result<_, TeamLoomError> {
+        let writer = scope.spawn(move || pipe.write_all(diff_bytes));
+        let output = child.wait_with_output()?;
+        writer
+            .join()
+            .map_err(|_| TeamLoomError::Io("patch writer failed".into()))??;
+        Ok(output)
+    })?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut ids = Vec::new();
+    for line in text.lines() {
+        let id = line.split_whitespace().next().unwrap_or_default();
+        validate_git_oid("patch_id", id)?;
+        ids.push(id);
     }
-    let fallback_hex = sha256_hex(diff_bytes);
-    let patch_hex = fallback_hex[..40].to_string();
-    let id = nonzero_digest_u64(patch_hex.as_bytes());
-    Ok((patch_hex, id))
+    if !output.status.success() || ids.is_empty() {
+        return Err(TeamLoomError::InvalidInput(
+            "Git returned no valid verbatim patch".into(),
+        ));
+    }
+    let hash = if ids.len() == 1 {
+        ids[0].to_owned()
+    } else {
+        sha256_hex(ids.join("\n").as_bytes())[..40].to_owned()
+    };
+    let id = nonzero_digest_u64(hash.as_bytes());
+    Ok((hash, id))
 }
