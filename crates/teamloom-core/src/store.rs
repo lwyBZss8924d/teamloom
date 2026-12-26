@@ -2022,12 +2022,9 @@ impl TeamLoomStore {
         // Hosts report the current target ref. A stale PR may contain only its merge base.
         let contained;
         let new_base_sha = if let Some(repo) = &self.git_dir {
-            if target_tip_sha == Some(new_base_sha) {
-                contained = crate::repository::merge_base(repo, new_base_sha, new_head_sha)?;
-                contained.as_str()
-            } else {
-                new_base_sha
-            }
+            // A separately observed target must get exactly the same ancestry check.
+            contained = crate::repository::merge_base(repo, new_base_sha, new_head_sha)?;
+            contained.as_str()
         } else {
             new_base_sha
         };

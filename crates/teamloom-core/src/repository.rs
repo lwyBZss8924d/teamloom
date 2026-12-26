@@ -43,6 +43,7 @@ pub(crate) fn merge_base(repo: &Path, tip: &str, head: &str) -> Result<String, T
         .output()?;
     let base = String::from_utf8_lossy(&result.stdout);
     if !result.status.success() || base.lines().count() != 1 {
+        validate_commits(repo, tip, head)?;
         return Err(TeamLoomError::Conflict(
             "missing or ambiguous merge base".into(),
         ));
@@ -52,7 +53,7 @@ pub(crate) fn merge_base(repo: &Path, tip: &str, head: &str) -> Result<String, T
     Ok(base.to_owned())
 }
 
-fn repository_patch(repo: &Path, base: &str, head: &str) -> Result<(String, u64), TeamLoomError> {
+fn validate_commits(repo: &Path, base: &str, head: &str) -> Result<(), TeamLoomError> {
     for oid in [base, head] {
         validate_git_oid("commit", oid)?;
         let ty = git(repo).args(["cat-file", "-t", oid]).output()?;
@@ -62,6 +63,11 @@ fn repository_patch(repo: &Path, base: &str, head: &str) -> Result<(String, u64)
             )));
         }
     }
+    Ok(())
+}
+
+fn repository_patch(repo: &Path, base: &str, head: &str) -> Result<(String, u64), TeamLoomError> {
+    validate_commits(repo, base, head)?;
     // Stream arbitrarily large binary patches and check both processes, including partial diffs.
     let mut diff = git(repo)
         .args([

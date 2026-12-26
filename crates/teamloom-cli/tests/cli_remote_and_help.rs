@@ -667,6 +667,11 @@ fn bare_repository_pins_verbatim_patch_across_rebased_heads() {
         cmd.extend_from_slice(extra);
         invoke(&cmd)
     };
+    let target = invoke(&["scrum", "observe-target", "--target-tip-sha", &new_base]);
+    assert_eq!(target["target_tip_sha"], new_base);
+    let split = sync(&first, &[]);
+    assert_eq!(split["base_sha"], base, "{split}");
+    assert_eq!(split["patch_hash"], patch);
     let behind = sync(&first, &["--target-tip-sha", &new_base]);
     assert_eq!(behind["base_sha"], base, "{behind}");
     assert_eq!(behind["verifier_verdict"], "pass");
