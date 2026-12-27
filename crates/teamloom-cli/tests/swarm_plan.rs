@@ -20,13 +20,18 @@ test -z "${TEAMLOOM_TOKEN:-}"
 test -z "${TEAMLOOM_OPERATOR_TOKEN:-}"
 echo "private-client-output"
 echo "private-client-error" >&2
-read -r prefix
-test "$prefix" = "Use no workflows or subagents. Complete a single independent pass."
 job=$(cat)
+prefix="Use no workflows or subagents. Complete a single independent pass.
+"
+case "$job" in
+  first) case "$*" in *--no-subagents*) exit 10 ;; esac ;;
+  "$prefix"*) job=${job#"$prefix"}; test "$job" != first ;;
+  *) exit 11 ;;
+esac
 case "$job" in
   stop) echo "$job" >> trace; exit 3 ;;
   hosted) test "${0##*/}" = codex-test; test "$*" = "--cloud exec --env example -" ;;
-  reduce) test -e first; test -e second ;;
+  reduce) test -e first; test -e second; test "$2" = "--no-subagents" ;;
 esac
 echo "$job" >> trace
 touch "$job"
@@ -40,9 +45,13 @@ touch "$job"
     let mut hosted = lane("hosted", &[]);
     hosted["client"] = json!("codex-test-cloud");
     hosted["cloud_env"] = json!("example");
+    let mut first = lane("first", &[]);
+    first["mode"] = json!("native");
+    let mut reduce = lane("reduce", &["first", "second"]);
+    reduce["mode"] = json!("independent");
     let lanes = vec![
-        lane("reduce", &["first", "second"]),
-        lane("first", &[]),
+        reduce,
+        first,
         lane("stop", &[]),
         lane("second", &[]),
         lane("blocked", &["stop"]),
@@ -70,7 +79,10 @@ touch "$job"
         assert!(!String::from_utf8_lossy(&out.stdout).contains("private-client"));
         serde_json::from_slice::<Value>(&out.stdout).expect("json")
     };
-    assert_eq!(invoke(false)["launches"][0]["depth"], 0);
+    let preview = invoke(false);
+    assert_eq!(preview["launches"][0]["depth"], 0);
+    assert_eq!(preview["launches"][0]["mode"], "native");
+    assert_eq!(preview["launches"][1]["mode"], "independent");
     assert!(!root.join("trace").exists());
     let result = invoke(true);
     assert_eq!(result["outcomes"]["reduce"], "process_ok");

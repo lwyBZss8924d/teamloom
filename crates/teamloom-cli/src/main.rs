@@ -184,6 +184,7 @@ enum BoardAction {
 #[derive(Subcommand)]
 enum SwarmAction {
     /// Preview a trusted local JSON job graph. No process launches unless --execute is given.
+    /// Set each lane's mode to native for client autonomy or independent (default) for one pass.
     Plan {
         #[arg(long)]
         file: PathBuf,

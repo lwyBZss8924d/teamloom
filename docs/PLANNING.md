@@ -63,11 +63,11 @@ the reducer verifies them. Keep secrets and credential files out of the plan.
 {
   "max_parallel": 2,
   "lanes": [
-    {"team":"docs","client":"codex-test","target":{"kind":"local"},
+    {"team":"docs","client":"codex-test","mode":"native","target":{"kind":"local"},
      "worktree":"/work/docs","brief_en":"Write the usage report to the shared build folder."},
-    {"team":"unit","client":"claude","target":{"kind":"ssh","target":"worker-01"},
+    {"team":"unit","client":"claude","mode":"native","target":{"kind":"ssh","target":"worker-01"},
      "worktree":"/work/unit","brief_en":"Write the test report to the shared build folder."},
-    {"team":"join","client":"codex","target":{"kind":"local"},
+    {"team":"join","client":"codex","mode":"independent","target":{"kind":"local"},
      "worktree":"/work/join","needs":["docs","unit"],
      "brief_en":"Check both report revisions, then summarize the observed results."}
   ]
@@ -94,9 +94,17 @@ for a fresh Cloud session. Each selects its own installed CLI and uses
 `--cloud exec --env` without changing accounts or retrying on another profile.
 Real execution can consume provider resources.
 
-TeamLoom passes a single-pass, no-workflows directive to every client and uses
-the native no-subagents option on fresh Codex threads. Resumes inherit the existing session configuration. The directive is guidance, not
-a sandbox. Briefs travel through stdin, with AgY receiving its prompt argument
+Choose the mode for each lane and check it in the preview.
+
+- `native` forwards the brief without a prefix. The client decides how to use
+  its configured workflows and subagents within existing permissions.
+- `independent` requests one pass without workflows or subagents. Fresh Codex
+  and Codex Test invocations also receive `--no-subagents`. Use this for isolated
+  checks. Plans that omit the field retain this behavior.
+
+Resuming a session preserves its previous settings. A prompt cannot enforce
+isolation. The parallel limit counts launched lanes, excluding work delegated
+inside a client. Briefs travel through stdin, with AgY receiving its prompt argument
 on the target. Child output is discarded. Keep reports in the authorized
 workspace. The command returns per-team process outcomes. Only `process_ok`
 unlocks dependents. A successful Codex Cloud submission returns `submitted`

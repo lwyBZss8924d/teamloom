@@ -294,6 +294,14 @@ fn heterogeneous_previews_keep_briefs_out_of_argv_and_reject_option_injection() 
         assert!(!cmd.argv.join(" ").contains("--dangerously"));
     }
     assert!(commands[0].argv.iter().any(|a| a == "--no-subagents"));
+    lanes[1]["mode"] = json!("native");
+    let native = plan(&lanes).expect("native remote");
+    let remote = native[1].argv.last().expect("remote");
+    assert!(!remote.contains("--no-subagents"));
+    assert!(remote.contains("'--service-tier' 'default'"));
+    lanes[1]["mode"] = json!("typo");
+    assert!(serde_json::from_value::<SwarmPlan>(json!({"max_parallel":4,"lanes":lanes})).is_err());
+    lanes[1]["mode"] = json!("independent");
     lanes[0]["session_id"] = json!("existing");
     lanes[1]["session_id"] = json!("second");
     let resumed = plan(&lanes).expect("resume");

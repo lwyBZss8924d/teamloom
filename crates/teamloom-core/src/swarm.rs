@@ -35,7 +35,18 @@ pub enum Target {
     },
 }
 
-/// One independent process with explicit dependency edges.
+/// How the launcher delivers the brief. Neither mode grants client permissions.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LaneMode {
+    /// Preserve single-pass behavior for existing plans and isolated reviews.
+    #[default]
+    Independent,
+    /// Use the client's own workflow and delegation settings.
+    Native,
+}
+
+/// One process with explicit dependency edges.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Lane {
@@ -45,6 +56,9 @@ pub struct Lane {
     pub target: Target,
     /// Installed client on that host.
     pub client: ClientKind,
+    /// Select per task, without inferring intent from team names or dependencies.
+    #[serde(default)]
+    pub mode: LaneMode,
     /// An operator-selected checkout on that host.
     pub worktree: String,
     /// Optional native session to resume.
@@ -73,6 +87,8 @@ pub struct SwarmPlan {
 pub struct Launch {
     /// Team served by this invocation.
     pub team: String,
+    /// Effective brief policy, including when the plan omitted it.
+    pub mode: LaneMode,
     /// Zero-based topological level. Unrelated levels need not wait for one another.
     pub depth: usize,
     /// Dependencies, in plan order.
@@ -140,10 +156,11 @@ impl Lane {
                     // Resume inherits the native profile. New-thread-only options fail parsing.
                     vec![self.client.as_str(), "exec", "resume", id, "-"]
                 } else {
-                    vec![
-                        self.client.as_str(),
-                        "exec",
-                        "--no-subagents",
+                    let mut args = vec![self.client.as_str(), "exec"];
+                    if self.mode == LaneMode::Independent {
+                        args.push("--no-subagents");
+                    }
+                    args.extend([
                         "--model",
                         "gpt-6.3-astra",
                         "--effort",
@@ -151,7 +168,8 @@ impl Lane {
                         "--service-tier",
                         "default",
                         "-",
-                    ]
+                    ]);
+                    args
                 }
             }
             ClientKind::CodexCloud | ClientKind::CodexTestCloud => vec![
@@ -183,11 +201,11 @@ impl Lane {
                 args
             }
             ClientKind::Agy => {
-                // AgY takes the prompt as the value of --print. Keep it out of the SSH script.
+                // Keep the prompt out of the SSH script. The sentinel preserves trailing newlines.
                 let mut args = vec![
                     "/bin/sh",
                     "-c",
-                    r#"brief=$(cat) && exec agy "$@" --print "$brief""#,
+                    r#"brief=$(cat && printf .) && exec agy "$@" --print "${brief%.}""#,
                     "agy",
                     "--model",
                     "gemini-4-carbon",
@@ -202,6 +220,7 @@ impl Lane {
         };
         let mut launch = Launch {
             team: self.team.clone(),
+            mode: self.mode,
             depth: 0,
             needs: self.needs.clone(),
             cwd: None,
@@ -299,15 +318,18 @@ impl Lane {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()?;
-        let brief = format!(
-            "Use no workflows or subagents. Complete a single independent pass.\n{}",
-            self.brief_en
-        );
         let sent = child
             .stdin
             .take()
             .ok_or_else(|| std::io::Error::other("stdin unavailable"))
-            .and_then(|mut input| input.write_all(brief.as_bytes()));
+            .and_then(|mut input| {
+                if launch.mode == LaneMode::Independent {
+                    input.write_all(
+                        b"Use no workflows or subagents. Complete a single independent pass.\n",
+                    )?;
+                }
+                input.write_all(self.brief_en.as_bytes())
+            });
         let exit = child.wait()?;
         sent.map(|()| exit)
     }
