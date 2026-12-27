@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use teamloom_formal::planning::{admits_lane, lane_ready};
 
 use crate::guard::{detect_secret_pattern, validate_english_a2a_text, validate_identifier};
-use crate::runtime::{shell_single_quote, ClientKind};
+use crate::runtime::{shell_single_quote, ClientKind, CLAUDE_MODEL};
 use crate::TeamLoomError;
 
 /// Routes are explicit. There is no host discovery, VM creation or credential transfer.
@@ -189,7 +189,7 @@ impl Lane {
                     "claude",
                     "--print",
                     "--model",
-                    "opus-5.6",
+                    CLAUDE_MODEL,
                     "--effort",
                     "max",
                     "--settings",

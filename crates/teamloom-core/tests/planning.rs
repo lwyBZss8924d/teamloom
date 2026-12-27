@@ -277,6 +277,10 @@ fn heterogeneous_previews_keep_briefs_out_of_argv_and_reject_option_injection() 
             .preview()
     };
     let commands = plan(&lanes).expect("commands");
+    assert!(commands[3]
+        .argv
+        .windows(2)
+        .any(|args| args == ["--model", "claude-opus-5-6"]));
     assert_eq!(&commands[4].argv[..3], ["codex", "--cloud", "exec"]);
     assert_eq!(
         &commands[5].argv,

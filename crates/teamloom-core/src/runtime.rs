@@ -10,11 +10,14 @@ use serde::{Deserialize, Serialize};
 use crate::error::TeamLoomError;
 use crate::guard::validate_identifier;
 
+/// Pin the provider ID across interactive and one-shot Claude launches.
+pub(crate) const CLAUDE_MODEL: &str = "claude-opus-5-6";
+
 /// Supported AI Engineer CLI client runtimes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ClientKind {
-    /// Claude Code CLI (`opus-5.6`, `--effort max`, Ultracode + Code Mode).
+    /// Claude Code CLI (Opus 5.6, `--effort max`, Ultracode + Code Mode).
     Claude,
     /// Antigravity CLI (`gemini-4-carbon`, `--effort high`).
     Agy,
@@ -151,7 +154,7 @@ pub fn build_cli_launch_command_with_policy(
                 None => String::new(),
             };
             format!(
-                "{cd_prefix}CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1 claude --model opus-5.6 \
+                "{cd_prefix}CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1 claude --model {CLAUDE_MODEL} \
                  --effort max{perm} \
                  --settings '{{\"ultracode\":true}}' \
                  --exclude-dynamic-system-prompt-sections{sid_flag}"

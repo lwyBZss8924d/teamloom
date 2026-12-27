@@ -989,6 +989,9 @@ fn t10_i1_i2_durable_early_signals_single_use_keys_replay_journal_and_cli_comman
         })
         .expect("build launch cmd");
         assert!(cmd.contains("/tmp/worktree-01"));
+        if client == ClientKind::Claude {
+            assert!(cmd.contains("--model claude-opus-5-6 "));
+        }
     }
 
     // Check `pm_scrum` cycle report.
